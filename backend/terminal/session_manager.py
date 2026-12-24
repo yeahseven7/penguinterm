@@ -165,7 +165,8 @@ class SessionManager:
 
         self.db.log("INFO", f"session {session_id} created ({kind}, shell={shell['id']}, "
                             f"restricted={restricted}, by {user['username']})", "terminal")
-        events_bus.publish("session_created", self.describe(session, for_user=None))
+        if session.kind == "shared":
+            events_bus.publish("session_created", {"id": session.id, "kind": "shared"})
         return session
 
     def _owner_user_id(self) -> int:
@@ -247,7 +248,8 @@ class SessionManager:
         session.exited = True
         session.ended_at = time.time()
         self.db.log("INFO", f"session {session.id} exited", "terminal")
-        events_bus.publish("session_exited", {"id": session.id})
+        if session.kind == "shared":
+            events_bus.publish("session_exited", {"id": session.id, "kind": "shared"})
         for key, sub in list(session.subscribers.items()):
             self._offer(session, key, sub, None)
 
@@ -340,7 +342,8 @@ class SessionManager:
                 sub.queue.put_nowait(None)
             except asyncio.QueueFull:
                 pass
-        events_bus.publish("session_closed", {"id": session.id})
+        if session.kind == "shared":
+            events_bus.publish("session_closed", {"id": session.id, "kind": "shared"})
         return True
 
     # ------------------------------------------------------------------

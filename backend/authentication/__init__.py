@@ -93,12 +93,17 @@ class AuthService:
         user = self.create_user(username, password, role)
         return password, user
 
-    def change_password(self, user_id: int, new_password: str) -> None:
+    def change_password(self, user_id: int, new_password: str) -> str:
         if len(new_password) < 8:
             raise ValueError("Password must be ≥8 chars")
         password_hash, salt = security.hash_password(new_password)
         self.db.update_user(user_id, password_hash=password_hash, salt=salt)
+        self.db.revoke_user_tokens(user_id)
+        token = security.new_token()
+        self.db.store_token(security.hash_token(token), user_id,
+                            security.TOKEN_TTL_SECONDS, label="web")
         self.db.log("INFO", f"password changed for user id {user_id}", "auth")
+        return token
 
 
 def require_role(*allowed: str):

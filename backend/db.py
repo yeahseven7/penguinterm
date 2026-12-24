@@ -246,6 +246,9 @@ class Database:
     def revoke_token(self, token_hash: str) -> None:
         self.execute("DELETE FROM auth_tokens WHERE token_hash = ?", (token_hash,))
 
+    def revoke_user_tokens(self, user_id: int) -> None:
+        self.execute("DELETE FROM auth_tokens WHERE user_id = ?", (user_id,))
+
     def purge_expired_tokens(self) -> None:
         self.execute("DELETE FROM auth_tokens WHERE expires_at <= ?", (time.time(),))
 

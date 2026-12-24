@@ -83,6 +83,42 @@ def resolve_download_path(cfg: Config, db: Database, requested: str) -> Path | N
     return resolved
 
 
+class _PinnedHttpxTransport:
+    """httpx transport that pins DNS to a validated IP and retains URL host for Host/SNI."""
+    def __new__(cls, hostname: str, address: str, port: int):
+        import httpx
+        import httpcore
+
+        class PinnedBackend(httpcore.AsyncNetworkBackend):
+            async def connect_tcp(self, host, port, timeout=None, local_address=None,
+                                  socket_options=None):
+                return await self.backend.connect_tcp(address, port, timeout,
+                                                      local_address, socket_options)
+
+            async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+                return await self.backend.connect_unix_socket(path, timeout, socket_options)
+
+            async def sleep(self, seconds):
+                await self.backend.sleep(seconds)
+
+            def __init__(self):
+                self.backend = httpcore.AutoBackend()
+
+        class PinnedTransport(httpx.AsyncHTTPTransport):
+            def __init__(self):
+                super().__init__(verify=False, trust_env=False)
+                self._pool = httpcore.AsyncConnectionPool(
+                    ssl_context=self._pool._ssl_context,
+                    max_connections=10, max_keepalive_connections=0,
+                    network_backend=PinnedBackend())
+
+            async def handle_async_request(self, request):
+                request.extensions["sni_hostname"] = hostname.encode("idna")
+                return await super().handle_async_request(request)
+
+        return PinnedTransport()
+
+
 class TransferService:
     def __init__(self, cfg: Config, db: Database):
         self.cfg = cfg
@@ -129,8 +165,7 @@ class TransferService:
                                                   digest, "done", str(dest))
             self.db.log("INFO", f"transfer {transfer_id} received: {dest.name} ({size} bytes)",
                         "transfer")
-            events_bus.publish("transfer_update", {"id": transfer_id, "status": "done",
-                                                   "filename": dest.name})
+            events_bus.publish("transfer_update", {"id": transfer_id, "status": "done"})
             return {"id": transfer_id, "path": str(dest), "size": size, "sha256": digest,
                     "filename": dest.name}
         except Exception:
@@ -157,12 +192,13 @@ class TransferService:
 
     # ------------------------------------------------------------------
     @staticmethod
-    def validate_peer_host(host: str) -> str:
+    def validate_peer_host(host: str) -> tuple[str, str]:
         """Reject loopback/private/link-local/reserved destinations, including DNS answers."""
         import socket
         value = host.strip().strip("[]")
         if not value or any(c in value for c in "/\\@?#"):
             raise ValueError("Invalid peer host")
+        value = value.encode("idna").decode("ascii")
         try:
             addresses = {ipaddress.ip_address(value)}
         except ValueError:
@@ -173,7 +209,10 @@ class TransferService:
                 raise ValueError("Peer host could not be resolved") from exc
         if not addresses or any(not addr.is_global for addr in addresses):
             raise ValueError("Peer destination must resolve only to globally routable addresses")
-        return value
+        # Deterministically pin one validated address; never let the HTTP client
+        # resolve the original hostname independently after this check.
+        address = sorted(addresses, key=lambda item: (item.version, int(item)))[0]
+        return value, str(address)
 
     async def push_to_peer(self, *, host: str, port: int, tls: bool,
                            username: str, password: str,
@@ -181,7 +220,9 @@ class TransferService:
         """Log in to a peer server and upload the file to its inbox."""
         import httpx
 
-        host = self.validate_peer_host(host)
+        if not 1 <= int(port) <= 65535:
+            raise ValueError("Peer port must be between 1 and 65535")
+        host, pinned_ip = self.validate_peer_host(host)
         scheme = "https" if tls else "http"
         base = f"{scheme}://{host}:{port}"
         verify = False if tls else True  # self-signed by default; user opted in via 'tls'
@@ -193,8 +234,10 @@ class TransferService:
 
         digest = self.sha256_file(source)
 
+        transport = _PinnedHttpxTransport(host, pinned_ip, port)
         async with httpx.AsyncClient(base_url=base, verify=verify, timeout=30,
-                                     follow_redirects=False, trust_env=False) as client:
+                                     follow_redirects=False, trust_env=False,
+                                     transport=transport) as client:
             login = await client.post("/api/auth/login",
                                       json={"username": username, "password": password})
             if login.status_code != 200:
@@ -220,7 +263,6 @@ class TransferService:
                                               size, digest, "done", str(source))
         self.db.log("INFO", f"transfer {transfer_id} sent to {host}:{port}: {source.name}",
                     "transfer")
-        events_bus.publish("transfer_update", {"id": transfer_id, "status": "done",
-                                               "filename": source.name})
+        events_bus.publish("transfer_update", {"id": transfer_id, "status": "done"})
         return {"id": transfer_id, "peer": f"{host}:{port}", "size": size,
                 "sha256": digest, "peer_response": result}

@@ -17,6 +17,7 @@ Restricted mode is ON by default for remote (non-owner) sessions.
 from __future__ import annotations
 
 import hashlib
+import logging
 import hmac
 import os
 import re
@@ -181,7 +182,18 @@ def apply_windows_job_object(pid: int) -> Any:
         import ctypes
         from ctypes import wintypes
 
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                                                      ctypes.c_void_p, wintypes.DWORD]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
 
         class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
             _fields_ = [
@@ -236,11 +248,21 @@ def apply_windows_job_object(pid: int) -> Any:
         # PROCESS_QUERY_LIMITED_INFORMATION (0x1000) — documented as the minimum
         # for AssignProcessToJobObject; no VM read/write is requested.
         process = kernel32.OpenProcess(0x0100 | 0x0001 | 0x1000, False, pid)
-        if process:
-            kernel32.AssignProcessToJobObject(job, process)
+        if not process:
+            raise ctypes.WinError(ctypes.get_last_error(), "OpenProcess failed")
+        try:
+            if not kernel32.AssignProcessToJobObject(job, process):
+                raise ctypes.WinError(ctypes.get_last_error(), "AssignProcessToJobObject failed")
+        finally:
             kernel32.CloseHandle(process)
         return job
-    except Exception:
+    except Exception as exc:
+        try:
+            if 'job' in locals() and job:
+                kernel32.CloseHandle(job)
+        except Exception:
+            pass
+        logging.getLogger(__name__).error("Windows terminal job limits could not be applied: %s", exc)
         return None
 
 

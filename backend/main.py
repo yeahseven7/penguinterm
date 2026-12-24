@@ -50,6 +50,7 @@ sessions: SessionManager
 
 START_TIME = time.time()
 ACTIVE_WS: set[WebSocket] = set()
+ACTIVE_WS_USERS: dict[WebSocket, int] = {}
 _login_attempts: dict[str, list[float]] = {}
 LOGIN_WINDOW_SECONDS = 60
 LOGIN_MAX_ATTEMPTS = 10
@@ -88,6 +89,29 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PATCH", "DELETE", "PUT"],
     allow_headers=["Authorization", "Content-Type", "X-Sha256"],
 )
+
+
+@app.middleware("http")
+async def upload_body_limit(request: Request, call_next):
+    if request.url.path in ("/api/transfer/upload", "/api/transfer/receive"):
+        limit = int(cfg.get("max_upload_bytes", 512 * 1024 * 1024)) + 1024 * 1024
+        try:
+            if int(request.headers.get("content-length", "0")) > limit:
+                return JSONResponse({"detail": "Request body exceeds upload limit"}, status_code=413)
+        except ValueError:
+            return JSONResponse({"detail": "Invalid Content-Length"}, status_code=400)
+        received = 0
+        receive = request._receive
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    raise HTTPException(413, "Request body exceeds upload limit")
+            return message
+        request = Request(request.scope, limited_receive)
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -224,6 +248,15 @@ async def authenticate_ws(ws: WebSocket) -> dict[str, Any] | None:
     return auth.authenticate(ws_token(ws))
 
 
+def close_user_websockets(user_id: int) -> None:
+    for ws, connected_user_id in list(ACTIVE_WS_USERS.items()):
+        if connected_user_id == user_id:
+            try:
+                asyncio.get_running_loop().create_task(ws.close(code=4401, reason="Account permissions changed"))
+            except RuntimeError:
+                pass
+
+
 def client_ip(request_or_ws) -> str:
     client = getattr(request_or_ws, "client", None)
     return client.host if client else "unknown"
@@ -307,13 +340,17 @@ async def auth_me(user: dict = Depends(require_role())):
 
 
 @app.post("/api/auth/change-password")
-async def auth_change_password(body: ChangePasswordBody,
+async def auth_change_password(body: ChangePasswordBody, request: Request,
                                user: dict = Depends(require_role())):
     try:
-        auth.change_password(user["id"], body.new_password)
+        token = auth.change_password(user["id"], body.new_password)
     except ValueError as exc:
         raise HTTPException(422, str(exc))
-    return {"ok": True}
+    close_user_websockets(int(user["id"]))
+    response = JSONResponse({"ok": True})
+    response.set_cookie("pt_token", token, httponly=True, samesite="lax",
+                        secure=bool(cfg.get("tls")), max_age=60 * 60 * 24 * 14)
+    return response
 
 
 @app.post("/api/auth/register-with-invite")
@@ -366,6 +403,8 @@ async def users_patch(user_id: int, body: PatchUserBody,
     if body.status and body.status in ("active", "pending", "blocked"):
         patch["status"] = body.status
     db.update_user(user_id, **patch)
+    if patch.get("role") or patch.get("status"):
+        close_user_websockets(user_id)
     return public_user(db.get_user(user_id) or {})
 
 
@@ -375,6 +414,7 @@ async def users_delete(user_id: int, user: dict = Depends(require_role("owner"))
     if target and target["role"] == "owner":
         raise HTTPException(400, "Cannot delete the owner account")
     db.delete_user(user_id)
+    close_user_websockets(user_id)
     return {"ok": True}
 
 
@@ -859,6 +899,7 @@ async def ws_events(ws: WebSocket):
         return
     await ws.accept()
     ACTIVE_WS.add(ws)
+    ACTIVE_WS_USERS[ws] = int(user["id"])
     queue = await events_bus.subscribe()
     try:
         await ws.send_text(json.dumps({"event": "hello", "payload":
@@ -875,6 +916,7 @@ async def ws_events(ws: WebSocket):
         pass
     finally:
         ACTIVE_WS.discard(ws)
+        ACTIVE_WS_USERS.pop(ws, None)
         await events_bus.unsubscribe(queue)
 
 
@@ -896,6 +938,7 @@ async def ws_term(ws: WebSocket, session_id: str):
 
     await ws.accept()
     ACTIVE_WS.add(ws)
+    ACTIVE_WS_USERS[ws] = int(user["id"])
     db.log("INFO", f"ws attach: {user['username']} -> session {session_id}", "net")
 
     # session metadata, then replay, then live stream
@@ -938,6 +981,15 @@ async def ws_term(ws: WebSocket, session_id: str):
             message = await ws.receive()
             if message["type"] == "websocket.disconnect":
                 break
+            user = auth.authenticate(ws_token(ws))
+            if not user or user.get("status") != "active":
+                await ws.close(code=4401)
+                break
+            current_user = auth.authenticate(ws_token(ws))
+            if not current_user or current_user.get("status") != "active":
+                await ws.close(code=4401)
+                break
+            user = current_user
             data = message.get("bytes")
             if data is not None:
                 ok = await sessions.write(session, user, data)
@@ -979,6 +1031,7 @@ async def ws_term(ws: WebSocket, session_id: str):
         out_task.cancel()
         ctrl_task.cancel()
         ACTIVE_WS.discard(ws)
+        ACTIVE_WS_USERS.pop(ws, None)
         sessions.detach(session, sub)
         sessions.broadcast_viewers(session)
         db.log("INFO", f"ws detach: {user['username']} <- session {session_id}", "net")
