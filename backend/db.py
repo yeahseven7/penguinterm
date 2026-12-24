@@ -124,6 +124,50 @@ class Database:
             self._conn.commit()
             return cur
 
+    def setup_owner(self, username: str, password_hash: str, salt: str) -> int | None:
+        """Atomically create the sole first owner; return None if already set up."""
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                if self._conn.execute("SELECT 1 FROM users WHERE role='owner' LIMIT 1").fetchone():
+                    self._conn.rollback()
+                    return None
+                cur = self._conn.execute(
+                    "INSERT INTO users(username,password_hash,salt,role,status,created_at) VALUES (?,?,?,'owner','active',?)",
+                    (username, password_hash, salt, time.time()))
+                self._conn.commit()
+                return int(cur.lastrowid)
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def register_invited_user(self, token: str, now: float, username: str,
+                              password_hash: str, salt: str) -> tuple[int, dict[str, Any]] | None:
+        """Consume an available invite and create its account in one transaction."""
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                row = self._conn.execute(
+                    "SELECT * FROM invites WHERE token=? AND uses < max_uses AND (expires_at IS NULL OR expires_at >= ?)",
+                    (token, now)).fetchone()
+                if row is None:
+                    self._conn.rollback()
+                    return None
+                cur = self._conn.execute(
+                    "INSERT INTO users(username,password_hash,salt,role,status,created_at) VALUES (?,?,?,?,'active',?)",
+                    (username, password_hash, salt, row['role'], now))
+                uid = int(cur.lastrowid)
+                self._conn.execute("UPDATE invites SET uses=uses+1 WHERE token=?", (token,))
+                if row['room_id']:
+                    self._conn.execute("INSERT OR IGNORE INTO room_members(room_id,user_id,role) VALUES (?,?,?)",
+                                       (row['room_id'], uid, row['role']))
+                self._conn.commit()
+                user = dict(self._conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone())
+                return uid, user
+            except Exception:
+                self._conn.rollback()
+                raise
+
     def query(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
         with self._lock:
             cur = self._conn.execute(sql, params)

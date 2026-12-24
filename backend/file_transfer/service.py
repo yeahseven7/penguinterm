@@ -19,8 +19,11 @@ Design:
 from __future__ import annotations
 
 import hashlib
+import ipaddress
+import os
 import re
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -99,12 +102,14 @@ class TransferService:
         max_bytes = int(max_bytes or self.cfg.get("max_upload_bytes", 512 * 1024 * 1024))
         safe = sanitize_filename(filename)
         dest = unique_destination(self.cfg.inbox_dir, safe)
-        part = dest.with_suffix(dest.suffix + ".part")
-
         sha = hashlib.sha256()
         size = 0
+        part_name = None
         try:
-            with open(part, "wb") as out:
+            fd, part_name = tempfile.mkstemp(prefix=".penguinterm-", suffix=".part",
+                                             dir=self.cfg.inbox_dir)
+            part = Path(part_name)
+            with os.fdopen(fd, "wb") as out:
                 while True:
                     chunk = stream.read(CHUNK)
                     if not chunk:
@@ -116,9 +121,10 @@ class TransferService:
                     out.write(chunk)
             digest = sha.hexdigest()
             if expected_sha256 and expected_sha256.lower() != digest:
-                part.unlink(missing_ok=True)
                 raise ValueError("SHA-256 mismatch — file rejected")
-            part.replace(dest)
+            # Link atomically without overwriting a file created concurrently.
+            os.link(part, dest)
+            part.unlink()
             transfer_id = self.db.record_transfer(direction, peer, dest.name, size,
                                                   digest, "done", str(dest))
             self.db.log("INFO", f"transfer {transfer_id} received: {dest.name} ({size} bytes)",
@@ -128,7 +134,8 @@ class TransferService:
             return {"id": transfer_id, "path": str(dest), "size": size, "sha256": digest,
                     "filename": dest.name}
         except Exception:
-            part.unlink(missing_ok=True)
+            if part_name:
+                Path(part_name).unlink(missing_ok=True)
             raise
 
     def stage_outbound(self, source: Path, dest_name: str | None = None) -> Path:
@@ -149,12 +156,32 @@ class TransferService:
         return sha.hexdigest()
 
     # ------------------------------------------------------------------
+    @staticmethod
+    def validate_peer_host(host: str) -> str:
+        """Reject loopback/private/link-local/reserved destinations, including DNS answers."""
+        import socket
+        value = host.strip().strip("[]")
+        if not value or any(c in value for c in "/\\@?#"):
+            raise ValueError("Invalid peer host")
+        try:
+            addresses = {ipaddress.ip_address(value)}
+        except ValueError:
+            try:
+                addresses = {ipaddress.ip_address(item[4][0])
+                             for item in socket.getaddrinfo(value, None, type=socket.SOCK_STREAM)}
+            except OSError as exc:
+                raise ValueError("Peer host could not be resolved") from exc
+        if not addresses or any(not addr.is_global for addr in addresses):
+            raise ValueError("Peer destination must resolve only to globally routable addresses")
+        return value
+
     async def push_to_peer(self, *, host: str, port: int, tls: bool,
                            username: str, password: str,
                            source: Path, filename: str) -> dict[str, Any]:
         """Log in to a peer server and upload the file to its inbox."""
         import httpx
 
+        host = self.validate_peer_host(host)
         scheme = "https" if tls else "http"
         base = f"{scheme}://{host}:{port}"
         verify = False if tls else True  # self-signed by default; user opted in via 'tls'
@@ -166,7 +193,8 @@ class TransferService:
 
         digest = self.sha256_file(source)
 
-        async with httpx.AsyncClient(base_url=base, verify=verify, timeout=30) as client:
+        async with httpx.AsyncClient(base_url=base, verify=verify, timeout=30,
+                                     follow_redirects=False, trust_env=False) as client:
             login = await client.post("/api/auth/login",
                                       json={"username": username, "password": password})
             if login.status_code != 200:

@@ -25,7 +25,7 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import __version__
 from .authentication import AuthService, require_role
@@ -155,7 +155,7 @@ class JoinRoomBody(BaseModel):
 class CreateSessionBody(BaseModel):
     shell_id: str | None = None
     title: str | None = None
-    kind: str = "local"            # 'local' | 'shared'
+    kind: str = Field(default="local", pattern="^(local|shared)$")
     input_mode: str = "all"        # 'all' | 'owner'
     cols: int = 120
     rows: int = 30
@@ -260,14 +260,17 @@ async def auth_status():
 
 @app.post("/api/auth/setup")
 async def auth_setup(body: SetupBody):
-    if auth.owner_exists():
-        raise HTTPException(400, "Owner account already exists")
     try:
         user = auth.setup_owner(body.username.strip(), body.password)
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc))
     except ValueError as exc:
         raise HTTPException(422, str(exc))
     token, _ = auth.login(body.username.strip(), body.password) or (None, None)
-    return {"token": token, "user": public_user(user)}
+    response = JSONResponse({"token": token, "user": public_user(user)})
+    response.set_cookie("pt_token", token, httponly=True, samesite="lax",
+                        secure=bool(cfg.get("tls")), max_age=60 * 60 * 24 * 14)
+    return response
 
 
 @app.post("/api/auth/login")
@@ -315,19 +318,14 @@ async def auth_change_password(body: ChangePasswordBody,
 
 @app.post("/api/auth/register-with-invite")
 async def register_with_invite(body: InviteRegisterBody):
-    invite = rooms.validate_invite(body.invite_token)
-    if not invite:
-        raise HTTPException(403, "Invitation is invalid, expired or exhausted")
     try:
-        user = auth.create_user(body.username.strip(), body.password, invite["role"])
+        user = auth.register_invited_user(body.invite_token, body.username.strip(), body.password)
     except ValueError as exc:
         raise HTTPException(422, str(exc))
     except Exception as exc:
         raise HTTPException(409, f"Could not create account: {exc}")
-    rooms.consume_invite(body.invite_token)
-    if invite.get("room_id"):
-        db.execute("INSERT OR IGNORE INTO room_members(room_id, user_id, role) VALUES (?,?,?)",
-                   (invite["room_id"], user["id"], invite["role"]))
+    if not user:
+        raise HTTPException(403, "Invitation is invalid, expired or exhausted")
     token, _ = auth.login(body.username.strip(), body.password) or (None, None)
     response = JSONResponse({"token": token, "user": public_user(user)})
     response.set_cookie("pt_token", token, httponly=True, samesite="lax",
@@ -474,6 +472,8 @@ async def sessions_create(body: CreateSessionBody, user: dict = Depends(require_
             user=user, input_mode=body.input_mode, cols=body.cols, rows=body.rows)
     except PermissionError as exc:
         raise HTTPException(403, str(exc))
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
     except RuntimeError as exc:
         raise HTTPException(409, str(exc))
     return sessions.describe(session, user)
@@ -955,7 +955,9 @@ async def ws_term(ws: WebSocket, session_id: str):
             mtype = cmd.get("type")
             if mtype == "resize":
                 try:
-                    sessions.resize(session, int(cmd.get("cols", 120)), int(cmd.get("rows", 30)))
+                    sessions.resize(session, user, int(cmd.get("cols", 120)), int(cmd.get("rows", 30)))
+                except PermissionError:
+                    await ws.send_text(json.dumps({"type": "denied", "reason": "Resize is not permitted"}))
                 except (TypeError, ValueError):
                     pass
             elif mtype == "ping":

@@ -31,12 +31,12 @@ class AuthService:
         return self.db.query_one("SELECT id FROM users WHERE role='owner' LIMIT 1") is not None
 
     def setup_owner(self, username: str, password: str) -> dict[str, Any]:
-        if self.owner_exists():
-            raise RuntimeError("Owner account already exists")
         if len(username) < 2 or len(password) < 8:
             raise ValueError("Username must be ≥2 chars and password ≥8 chars")
         password_hash, salt = security.hash_password(password)
-        uid = self.db.create_user(username, password_hash, salt, role="owner", status="active")
+        uid = self.db.setup_owner(username, password_hash, salt)
+        if uid is None:
+            raise RuntimeError("Owner account already exists")
         self.db.log("INFO", f"owner account '{username}' created", "auth")
         return self.db.get_user(uid) or {}
 
@@ -63,6 +63,17 @@ class AuthService:
 
     def logout(self, token: str) -> None:
         self.db.revoke_token(security.hash_token(token))
+
+    def register_invited_user(self, token: str, username: str, password: str) -> dict[str, Any] | None:
+        if len(username) < 2 or len(password) < 8:
+            raise ValueError("Username must be ≥2 chars and password ≥8 chars")
+        password_hash, salt = security.hash_password(password)
+        result = self.db.register_invited_user(token, time.time(), username, password_hash, salt)
+        if result is None:
+            return None
+        _, user = result
+        self.db.log("INFO", f"user '{username}' registered by invitation", "auth")
+        return user
 
     def create_user(self, username: str, password: str, role: str) -> dict[str, Any]:
         if role not in security.ROLES:

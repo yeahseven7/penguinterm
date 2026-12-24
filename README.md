@@ -435,10 +435,11 @@ Remote shell access is powerful. PenguinTerm's posture, honestly stated:
    Blocked users cannot authenticate. Login attempts are rate-limited.
 2. **Restricted mode (default on for remote/non-owner sessions).**
    - Environment scrubbing (secrets like `*TOKEN*`/`*KEY*` are removed).
-   - **PATH shim interposition**: `sudo`, `shutdown`, `mkfs`, `diskpart`, …
-     resolve to refusal shims under restricted sessions (external commands
-     only — shell builtins cannot be intercepted, which is why this is not
-     the primary barrier).
+   - **PATH shims and command classification are defense-in-depth only.**
+     They are not a security sandbox: shell builtins, absolute executable
+     paths, alternate interpreters, and child processes can bypass command
+     name checks. Restricted mode must not be used as a hostile-user isolation
+     boundary.
    - **Resource limits.** Linux: `setrlimit` (CPU time, address space, file
      size, process count) + `umask 077` in the forked child. Windows: Job
      Object with process/memory caps (kill-on-close), best-effort via Win32.

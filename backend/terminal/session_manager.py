@@ -97,6 +97,8 @@ class SessionManager:
                kind: str, user: dict[str, Any],
                input_mode: str = "all", cols: int = 120, rows: int = 30,
                restricted: bool | None = None) -> Session:
+        if kind not in ("local", "shared"):
+            raise ValueError("Session kind must be 'local' or 'shared'")
         if kind == "shared" and user["role"] != "owner":
             raise PermissionError("Only the server owner can open a shared session")
         if kind == "local" and user["role"] != "owner":
@@ -317,9 +319,13 @@ class SessionManager:
             session.process.write(data)
         return True
 
-    def resize(self, session: Session, cols: int, rows: int) -> None:
-        session.cols, session.rows = max(cols, 1), max(rows, 1)
-        session.process.resize(session.rows, session.cols)
+    def resize(self, session: Session, user: dict[str, Any], cols: int, rows: int) -> None:
+        if not self.can_view(session, user) or not self.can_input(session, user):
+            raise PermissionError("Not allowed to resize this session")
+        cols = max(20, min(int(cols), 300))
+        rows = max(5, min(int(rows), 120))
+        session.cols, session.rows = cols, rows
+        session.process.resize(rows, cols)
 
     def close(self, session: Session, user: dict[str, Any] | None = None) -> bool:
         if user is not None and int(user["id"]) != session.created_by and user["role"] != "owner":
