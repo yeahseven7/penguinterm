@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import ipaddress
 import json
 import os
 import platform
@@ -34,6 +35,7 @@ from .config import get_config, project_root, Config
 from .db import Database
 from .events import events_bus
 from .file_transfer import TransferService, resolve_download_path, sanitize_filename
+from .file_transfer.service import transfer_payload_path
 from .multiplayer import RoomService
 from .networking.diagnostics import collect_diagnostics
 from .permissions import can_transfer_files
@@ -54,6 +56,7 @@ ACTIVE_WS_USERS: dict[WebSocket, int] = {}
 _login_attempts: dict[str, list[float]] = {}
 LOGIN_WINDOW_SECONDS = 60
 LOGIN_MAX_ATTEMPTS = 10
+LOGIN_ATTEMPTS_MAX_KEYS = 1024
 
 
 @contextlib.asynccontextmanager
@@ -262,13 +265,25 @@ def client_ip(request_or_ws) -> str:
     return client.host if client else "unknown"
 
 
+def login_limiter_key(ip: str, username: str) -> str:
+    return f"{ip}:{username.strip().lower()}"
+
+
 def rate_limit_login(key: str) -> bool:
     now = time.time()
     attempts = [t for t in _login_attempts.get(key, []) if now - t < LOGIN_WINDOW_SECONDS]
-    _login_attempts[key] = attempts
+    if not attempts:
+        _login_attempts.pop(key, None)
     if len(attempts) >= LOGIN_MAX_ATTEMPTS:
+        _login_attempts[key] = attempts
         return False
     attempts.append(now)
+    _login_attempts[key] = attempts
+    if len(_login_attempts) > LOGIN_ATTEMPTS_MAX_KEYS:
+        stale = [k for k, stamps in _login_attempts.items()
+                 if not any(now - t < LOGIN_WINDOW_SECONDS for t in stamps)]
+        for stale_key in stale:
+            _login_attempts.pop(stale_key, None)
     return True
 
 
@@ -309,7 +324,7 @@ async def auth_setup(body: SetupBody):
 @app.post("/api/auth/login")
 async def auth_login(body: LoginBody, request: Request,
                      authorization: str | None = Header(default=None)):
-    key = f"{client_ip(request)}:{body.username.lower()}"
+    key = login_limiter_key(client_ip(request), body.username)
     if not rate_limit_login(key):
         raise HTTPException(429, "Too many login attempts — wait a minute")
     result = auth.login(body.username.strip(), body.password)
@@ -397,10 +412,17 @@ async def users_patch(user_id: int, body: PatchUserBody,
         raise HTTPException(404, "User not found")
     if target["role"] == "owner" and body.role and body.role != "owner":
         raise HTTPException(400, "The owner role cannot be demoted")
+    if body.role is not None:
+        if body.role == "owner":
+            raise HTTPException(422, "The owner role cannot be assigned to additional accounts")
+        if body.role not in ("editor", "viewer"):
+            raise HTTPException(422, "Invalid role")
+    if body.status is not None and body.status not in ("active", "pending", "blocked"):
+        raise HTTPException(422, "Invalid status")
     patch: dict[str, Any] = {}
-    if body.role and body.role in ("editor", "viewer", "owner"):
+    if body.role is not None:
         patch["role"] = body.role
-    if body.status and body.status in ("active", "pending", "blocked"):
+    if body.status is not None:
         patch["status"] = body.status
     db.update_user(user_id, **patch)
     if patch.get("role") or patch.get("status"):
@@ -572,7 +594,7 @@ async def servers_list(user: dict = Depends(require_role())):
 
 
 @app.post("/api/servers")
-async def servers_add(body: SaveServerBody, user: dict = Depends(require_role())):
+async def servers_add(body: SaveServerBody, user: dict = Depends(require_role("owner", "editor"))):
     server_id = rooms.add_saved_server(body.label, body.host, body.port,
                                        body.tls, body.username)
     db.log("INFO", f"saved server '{body.label}' ({body.host}:{body.port}) added", "net")
@@ -580,13 +602,13 @@ async def servers_add(body: SaveServerBody, user: dict = Depends(require_role())
 
 
 @app.delete("/api/servers/{server_id}")
-async def servers_delete(server_id: int, user: dict = Depends(require_role())):
+async def servers_delete(server_id: int, user: dict = Depends(require_role("owner", "editor"))):
     db.remove_server(server_id)
     return {"ok": True}
 
 
 @app.post("/api/servers/{server_id}/test")
-async def servers_test(server_id: int, user: dict = Depends(require_role())):
+async def servers_test(server_id: int, user: dict = Depends(require_role("owner", "editor"))):
     row = db.query_one("SELECT * FROM saved_servers WHERE id = ?", (server_id,))
     if not row:
         raise HTTPException(404, "Server not found")
@@ -596,8 +618,82 @@ async def servers_test(server_id: int, user: dict = Depends(require_role())):
 
 
 @app.post("/api/servers/probe")
-async def servers_probe(body: ProbeServerBody, user: dict = Depends(require_role())):
+async def servers_probe(body: ProbeServerBody,
+                        user: dict = Depends(require_role("owner", "editor"))):
+    try:
+        _validate_probe_host(body.host)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
     return await _probe(body.host, body.port, body.tls)
+
+
+def _saved_server_host_exists(host: str) -> bool:
+    database = globals().get("db")
+    if database is None:
+        return False
+    try:
+        return database.query_one(
+            "SELECT 1 FROM saved_servers WHERE host = ? LIMIT 1", (host,)
+        ) is not None
+    except Exception:
+        return False
+
+
+def _probe_destination_blocked(addresses: list[Any]) -> bool:
+    for address in addresses:
+        candidates = [address]
+        mapped = getattr(address, "ipv4_mapped", None)
+        if mapped is not None:
+            candidates.append(mapped)
+        if any(addr.is_loopback or addr.is_link_local or addr.is_unspecified
+               for addr in candidates):
+            return True
+    return False
+
+
+def _validate_probe_host(host: str) -> str:
+    value = (host or "").strip()
+    if not value:
+        raise ValueError("Host is required")
+    if any(c in value for c in "/\\@?#") or any(c.isspace() for c in value):
+        raise ValueError("Invalid host")
+    literal = value
+    if value.startswith("[") or value.endswith("]"):
+        if not (value.startswith("[") and value.endswith("]")):
+            raise ValueError("Invalid host")
+        literal = value[1:-1]
+    if ":" in literal:
+        try:
+            address = ipaddress.ip_address(literal)
+        except ValueError as exc:
+            raise ValueError("Invalid host") from exc
+        if address.version != 6:
+            raise ValueError("Invalid host")
+        addresses = [address]
+        url_host = f"[{literal}]"
+    else:
+        try:
+            addresses = [ipaddress.ip_address(value)]
+        except ValueError:
+            try:
+                infos = socket.getaddrinfo(value, None, type=socket.SOCK_STREAM)
+            except OSError as exc:
+                raise ValueError("Host could not be resolved") from exc
+            addresses = []
+            for info in infos:
+                raw_addr = info[4][0].split("%", 1)[0]
+                try:
+                    address = ipaddress.ip_address(raw_addr)
+                except ValueError:
+                    continue
+                if address not in addresses:
+                    addresses.append(address)
+            if not addresses:
+                raise ValueError("Host could not be resolved")
+        url_host = value
+    if _probe_destination_blocked(addresses) and not _saved_server_host_exists(value):
+        raise ValueError("Host destination is not allowed")
+    return url_host
 
 
 async def _probe(host: str, port: int, tls: bool) -> dict[str, Any]:
@@ -605,8 +701,12 @@ async def _probe(host: str, port: int, tls: bool) -> dict[str, Any]:
     import httpx
     import time as _time
 
+    try:
+        url_host = _validate_probe_host(host)
+    except ValueError as exc:
+        return {"reachable": False, "latency_ms": None, "detail": str(exc)}
     scheme = "https" if tls else "http"
-    url = f"{scheme}://{host}:{int(port)}/api/health"
+    url = f"{scheme}://{url_host}:{int(port)}/api/health"
     started = _time.time()
     try:
         async with httpx.AsyncClient(verify=False if tls else True, timeout=5) as client:
@@ -654,15 +754,13 @@ async def transfers_delete(transfer_id: int, user: dict = Depends(require_role("
     row = db.query_one("SELECT * FROM transfers WHERE id = ?", (transfer_id,))
     if not row:
         raise HTTPException(404, "Transfer not found")
-    # Removing a record also removes the payload if it still lives in our inbox/outbox.
-    path = Path(row["path"]) if row.get("path") else None
-    if path:
-        resolved = resolve_download_path(cfg, db, str(path))
-        if resolved:
-            try:
-                resolved.unlink()
-            except OSError:
-                pass
+    # Sent transfers reference the user's original file; only received copies are our payload.
+    target = transfer_payload_path(cfg, row)
+    if target:
+        try:
+            target.unlink()
+        except OSError:
+            pass
     db.execute("DELETE FROM transfers WHERE id = ?", (transfer_id,))
     return {"ok": True}
 
@@ -777,10 +875,6 @@ async def shared_dirs_add(body: SharedDirBody, user: dict = Depends(require_role
         raise HTTPException(422, "Not a directory")
     resolved = str(path.resolve())
     db.add_shared_dir(resolved, body.label)
-    # Persist to config allowed_roots too so restarts keep behavior consistent.
-    allowed = set(cfg.get("allowed_roots", []))
-    allowed.add(resolved)
-    cfg.set("allowed_roots", sorted(allowed))
     return {"directories": db.list_shared_dirs()}
 
 
@@ -803,6 +897,41 @@ EDITABLE_SETTINGS = {
     "session_idle_minutes", "log_level",
 }
 RESTART_REQUIRED = {"host", "port", "tls"}
+BOOL_SETTINGS = {
+    "tls", "restricted_mode", "allow_owner_full_shell", "remote_create_sessions",
+    "compat_layer", "tailscale_enabled", "zerotier_enabled",
+}
+INT_SETTINGS_RANGES = {
+    "port": (1, 65535),
+    "scrollback_lines": (100, 100000),
+    "max_sessions": (1, 256),
+    "max_output_buffer": (10000, None),
+    "max_upload_bytes": (1024, None),
+    "session_idle_minutes": (0, None),
+}
+STR_SETTINGS = {
+    "host", "remote_cwd_jail", "remote_cwd_jail_path",
+    "public_ip_service", "relay_url", "log_level",
+}
+
+
+def validate_setting(key: str, value: Any) -> None:
+    if key in BOOL_SETTINGS:
+        if not isinstance(value, bool):
+            raise HTTPException(422, f"{key} must be a boolean")
+        return
+    if key in INT_SETTINGS_RANGES:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise HTTPException(422, f"{key} must be an integer")
+        low, high = INT_SETTINGS_RANGES[key]
+        if value < low or (high is not None and value > high):
+            raise HTTPException(422, f"{key} is out of range")
+        return
+    if key in STR_SETTINGS:
+        if not isinstance(value, str):
+            raise HTTPException(422, f"{key} must be a string")
+        if key == "remote_cwd_jail" and value not in ("home", "path", "none"):
+            raise HTTPException(422, "remote_cwd_jail must be 'home', 'path' or 'none'")
 
 
 @app.get("/api/settings")
@@ -815,6 +944,8 @@ async def settings_get(user: dict = Depends(require_role("owner"))):
 @app.put("/api/settings")
 async def settings_put(body: SettingsPatch, user: dict = Depends(require_role("owner"))):
     patch = {k: v for k, v in body.values.items() if k in EDITABLE_SETTINGS}
+    for key, value in patch.items():
+        validate_setting(key, value)
     restart = bool(RESTART_REQUIRED & patch.keys())
     cfg.update(patch)
     db.log("INFO", f"settings updated: {', '.join(sorted(patch)) or '(no changes)'}", "settings")
@@ -884,6 +1015,9 @@ async def server_restart(body: ShutdownBody, user: dict = Depends(require_role("
 # ---------------------------------------------------------------------------
 # websockets
 # ---------------------------------------------------------------------------
+_events_online: dict[str, int] = {}
+
+
 async def _ws_require_user(ws: WebSocket) -> dict[str, Any] | None:
     user = await authenticate_ws(ws)
     if not user or user.get("status") != "active":
@@ -894,13 +1028,17 @@ async def _ws_require_user(ws: WebSocket) -> dict[str, Any] | None:
 
 @app.websocket("/ws/events")
 async def ws_events(ws: WebSocket):
+    await ws.accept()
     user = await _ws_require_user(ws)
     if not user:
         return
-    await ws.accept()
     ACTIVE_WS.add(ws)
     ACTIVE_WS_USERS[ws] = int(user["id"])
     queue = await events_bus.subscribe()
+    online = _events_online.get(user["username"], 0) + 1
+    _events_online[user["username"]] = online
+    if online == 1:
+        events_bus.publish("user_online", {"username": user["username"]})
     try:
         await ws.send_text(json.dumps({"event": "hello", "payload":
                                        {"username": user["username"], "role": user["role"]},
@@ -918,10 +1056,17 @@ async def ws_events(ws: WebSocket):
         ACTIVE_WS.discard(ws)
         ACTIVE_WS_USERS.pop(ws, None)
         await events_bus.unsubscribe(queue)
+        remaining = _events_online.get(user["username"], 0) - 1
+        if remaining <= 0:
+            _events_online.pop(user["username"], None)
+            events_bus.publish("user_offline", {"username": user["username"]})
+        else:
+            _events_online[user["username"]] = remaining
 
 
 @app.websocket("/ws/term/{session_id}")
 async def ws_term(ws: WebSocket, session_id: str):
+    await ws.accept()
     user = await _ws_require_user(ws)
     if not user:
         return
@@ -936,7 +1081,6 @@ async def ws_term(ws: WebSocket, session_id: str):
         await ws.close(code=4403)
         return
 
-    await ws.accept()
     ACTIVE_WS.add(ws)
     ACTIVE_WS_USERS[ws] = int(user["id"])
     db.log("INFO", f"ws attach: {user['username']} -> session {session_id}", "net")
@@ -980,10 +1124,6 @@ async def ws_term(ws: WebSocket, session_id: str):
         while True:
             message = await ws.receive()
             if message["type"] == "websocket.disconnect":
-                break
-            user = auth.authenticate(ws_token(ws))
-            if not user or user.get("status") != "active":
-                await ws.close(code=4401)
                 break
             current_user = auth.authenticate(ws_token(ws))
             if not current_user or current_user.get("status") != "active":

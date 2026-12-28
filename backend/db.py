@@ -189,7 +189,8 @@ class Database:
 
     def recent_logs(self, limit: int = 200) -> list[dict[str, Any]]:
         return self.query(
-            "SELECT * FROM logs ORDER BY ts DESC LIMIT ?", (min(int(limit), 1000),)
+            "SELECT * FROM logs ORDER BY ts DESC LIMIT ?",
+            (min(max(int(limit), 1), 1000),),
         )
 
     # users -------------------------------------------------------------

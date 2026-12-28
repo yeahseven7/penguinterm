@@ -53,7 +53,6 @@ DEFAULTS: dict[str, Any] = {
     "restricted_mode": True,          # on by default for remote users
     "allow_owner_full_shell": True,   # owner's local terminals are unrestricted
     "max_upload_bytes": 512 * 1024 * 1024,
-    "allowed_roots": [],              # extra shared directories (absolute paths)
     "remote_cwd_jail": "home",        # 'home' | 'path' | 'none'  (remote sessions only)
     "remote_cwd_jail_path": "",
     # compatibility layer
@@ -84,8 +83,9 @@ class Config:
                 except OSError:
                     pass
         # Ensure a stable install token exists (used for relay rendezvous).
-        if not (data_dir() / "install.token").exists():
-            (data_dir() / "install.token").write_text(secrets.token_hex(16), encoding="utf-8")
+        token_path = self.path.parent / "install.token"
+        if not token_path.exists():
+            token_path.write_text(secrets.token_hex(16), encoding="utf-8")
 
     # ------------------------------------------------------------------
     def get(self, key: str, default: Any = None) -> Any:

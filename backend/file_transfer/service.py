@@ -22,7 +22,6 @@ import hashlib
 import ipaddress
 import os
 import re
-import shutil
 import tempfile
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -53,6 +52,27 @@ def unique_destination(directory: Path, filename: str) -> Path:
         if not candidate.exists():
             return candidate
     raise RuntimeError("Could not allocate a non-colliding filename")
+
+
+def is_stored_transfer_path(cfg: Config, path: str | Path) -> bool:
+    """True when path resolves inside the transfer inbox/outbox (not a shared dir)."""
+    raw = Path(path)
+    roots = [cfg.inbox_dir.resolve(), cfg.outbox_dir.resolve()]
+    try:
+        resolved = raw.resolve()
+    except (OSError, ValueError):
+        return False
+    return any(resolved == root or root in resolved.parents for root in roots)
+
+
+def transfer_payload_path(cfg: Config, row: dict[str, Any]) -> Path | None:
+    """Resolved payload path that may be unlinked when deleting a transfer row."""
+    if row.get("direction") != "receive":
+        return None
+    path = row.get("path")
+    if not path or not is_stored_transfer_path(cfg, path):
+        return None
+    return Path(path).resolve()
 
 
 def resolve_download_path(cfg: Config, db: Database, requested: str) -> Path | None:
@@ -159,7 +179,14 @@ class TransferService:
             if expected_sha256 and expected_sha256.lower() != digest:
                 raise ValueError("SHA-256 mismatch — file rejected")
             # Link atomically without overwriting a file created concurrently.
-            os.link(part, dest)
+            for attempt in range(5):
+                try:
+                    os.link(part, dest)
+                    break
+                except FileExistsError:
+                    if attempt == 4:
+                        raise
+                    dest = unique_destination(self.cfg.inbox_dir, safe)
             part.unlink()
             transfer_id = self.db.record_transfer(direction, peer, dest.name, size,
                                                   digest, "done", str(dest))
@@ -172,13 +199,6 @@ class TransferService:
             if part_name:
                 Path(part_name).unlink(missing_ok=True)
             raise
-
-    def stage_outbound(self, source: Path, dest_name: str | None = None) -> Path:
-        """Copy a validated source file into the outbox for sending."""
-        name = sanitize_filename(dest_name or source.name)
-        dest = unique_destination(self.cfg.outbox_dir, name)
-        shutil.copy2(source, dest)
-        return dest
 
     def sha256_file(self, path: Path) -> str:
         sha = hashlib.sha256()

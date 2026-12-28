@@ -88,7 +88,9 @@ class SessionManager:
         self.db = db
         self.sessions: dict[str, Session] = {}
         self._max_buffer = int(cfg.get("max_output_buffer", 2_000_000))
+        self._reaper_stop = threading.Event()
         security.ensure_shims(cfg.shim_dir)
+        threading.Thread(target=self._reaper_loop, name="session-reaper", daemon=True).start()
 
     # ------------------------------------------------------------------
     # creation
@@ -106,7 +108,13 @@ class SessionManager:
             if not (allow and user["role"] == "editor"):
                 raise PermissionError("Remote users may not open local sessions on this host")
 
+        cols = max(20, min(int(cols), 300))
+        rows = max(5, min(int(rows), 120))
+
         active = [s for s in self.sessions.values() if not s.exited]
+        if len(active) >= int(self.cfg.get("max_sessions", 16)):
+            self._evict_exited()
+            active = [s for s in self.sessions.values() if not s.exited]
         if len(active) >= int(self.cfg.get("max_sessions", 16)):
             raise RuntimeError("Session limit reached")
 
@@ -133,10 +141,10 @@ class SessionManager:
 
         if sys.platform == "win32":
             proc = _PlatformTerminal(argv, cwd=cwd, env=env,
-                                      rows=max(rows, 1), cols=max(cols, 1))
+                                      rows=rows, cols=cols)
         else:
             proc = _PlatformTerminal(argv, cwd=cwd, env=env,
-                                      rows=max(rows, 1), cols=max(cols, 1),
+                                      rows=rows, cols=cols,
                                       preexec_limits=(
                                           security.apply_linux_limits if restricted else None))
 
@@ -154,7 +162,7 @@ class SessionManager:
             restricted=restricted,
             input_mode=input_mode if input_mode in ("all", "owner") else "all",
             created_at=time.time(),
-            cols=max(cols, 1), rows=max(rows, 1),
+            cols=cols, rows=rows,
             process=proc,
         )
         if sys.platform == "win32" and restricted and proc.pid:
@@ -168,6 +176,32 @@ class SessionManager:
         if session.kind == "shared":
             events_bus.publish("session_created", {"id": session.id, "kind": "shared"})
         return session
+
+    def _evict_exited(self) -> None:
+        for session in list(self.sessions.values()):
+            if session.exited and not session.subscribers:
+                self.close(session)
+
+    def _reap_idle(self) -> None:
+        minutes = float(self.cfg.get("session_idle_minutes", 0) or 0)
+        if minutes <= 0:
+            return
+        cutoff = time.time() - minutes * 60
+        for session in list(self.sessions.values()):
+            if session.subscribers:
+                continue
+            if session.last_activity < cutoff:
+                try:
+                    self.close(session)
+                except Exception:
+                    pass
+
+    def _reaper_loop(self) -> None:
+        while not self._reaper_stop.wait(30):
+            try:
+                self._reap_idle()
+            except Exception:
+                pass
 
     def _owner_user_id(self) -> int:
         row = self.db.query_one("SELECT id FROM users WHERE role='owner' ORDER BY id LIMIT 1")
@@ -289,6 +323,8 @@ class SessionManager:
     def detach(self, session: Session, sub: Subscriber) -> None:
         if sub._key is not None:
             session.subscribers.pop(sub._key, None)
+        if session.exited and not session.subscribers:
+            self.close(session)
 
     def broadcast_viewers(self, session: Session) -> None:
         viewers = [{"username": s.username, "role": s.role}
@@ -380,6 +416,7 @@ class SessionManager:
         return self.sessions.get(session_id)
 
     def shutdown_all(self) -> None:
+        self._reaper_stop.set()
         for session in list(self.sessions.values()):
             try:
                 session.process.terminate()

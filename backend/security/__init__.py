@@ -3,12 +3,14 @@
 Layered model — no single mechanism is treated as a boundary:
 
   1. Identity & authorization (accounts, roles, approval for new users).
-  2. Optional sandbox for remote execution:
+  2. Restricted mode for remote execution — defense in depth, NOT a sandbox:
        - Linux: setrlimit resource limits + PATH shim interposition +
-         environment scrubbing + cwd jail. Where available, bwrap is used
-         for filesystem namespacing.
+         environment scrubbing + cwd jail.
        - Windows: Job Object limits (process cap, memory cap, kill on close)
          + PATH shim interposition + environment scrubbing.
+     Shell builtins and absolute executable paths bypass the shims, so a
+     remote user still runs as the server's OS user. For hostile users use
+     real isolation (containers, bubblewrap/firejail, dedicated OS accounts).
   3. Risk classifier for defense-in-depth logging of dangerous commands.
      This is NOT a command blacklist and is never the only barrier.
 

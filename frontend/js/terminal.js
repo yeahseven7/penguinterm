@@ -53,6 +53,7 @@ class TerminalTab {
     this.reconnectTimer = null;
     this.intentionalClose = false;
     this.exited = false;
+    this.consecutiveFailures = 0;
     this.lineBuffer = '';
     this.attachPromise = null;
   }
@@ -86,8 +87,11 @@ class TerminalTab {
       return;
     }
     this.ws.binaryType = 'arraybuffer';
+    let opened = false;
 
     this.ws.onopen = () => {
+      opened = true;
+      this.consecutiveFailures = 0;
       this._send({ type: 'resize', cols: this.term.cols, rows: this.term.rows });
       this.onStatus('connected');
       this._startPing();
@@ -105,6 +109,17 @@ class TerminalTab {
         this.term.write(`\r\n\x1b[31m[PenguinTerm] ${reason}.\x1b[0m\r\n`);
         this.onStatus('closed');
         return;
+      }
+      if (!opened && event.code === 1006) {
+        // Handshake was rejected before the socket opened (e.g. 403 from an
+        // unauthenticated/forbidden upgrade). Give up after a few attempts.
+        this.consecutiveFailures += 1;
+        if (this.consecutiveFailures >= 3) {
+          this.exited = true;
+          this.term.write('\r\n\x1b[31m[PenguinTerm] connection refused (not signed in or no access).\x1b[0m\r\n');
+          this.onStatus('closed');
+          return;
+        }
       }
       this.onStatus('lost');
       this._scheduleReconnect();
