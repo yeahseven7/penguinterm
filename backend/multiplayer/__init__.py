@@ -45,6 +45,8 @@ class RoomService:
                       created_by: int | None) -> dict[str, Any]:
         if role not in security.ROLES:
             raise ValueError("Invalid role")
+        if role == "owner":
+            raise ValueError("The owner role cannot be assigned to additional accounts")
         token = security.new_token()
         expires_at = time.time() + expires_hours * 3600 if expires_hours else None
         self.db.create_invite(token, role, room_id, max(1, int(max_uses)),

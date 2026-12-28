@@ -23,6 +23,10 @@ const state = {
   compatEnabled: false,
   pendingSendPath: null,
   reconnectDelays: {},
+  eventsWs: null,
+  eventsWsIntentionalClose: false,
+  eventsReconnectTimer: null,
+  eventsBackoffMs: 3000,
 };
 
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -160,10 +164,15 @@ function wireAuthForms() {
     $('#invite-form').dataset.token = extracted;
   });
 
-  window.addEventListener('pt:unauthorized', () => { state.user = null; showAuthScreen('login'); });
+  window.addEventListener('pt:unauthorized', () => {
+    state.user = null;
+    disconnectEvents();
+    showAuthScreen('login');
+  });
   $('#btn-logout').addEventListener('click', async () => {
     try { await api.post('/api/auth/logout'); } catch (_) {}
     state.user = null;
+    disconnectEvents();
     for (const tab of state.tabs.values()) tab.dispose();
     state.tabs.clear();
     showAuthScreen('login');
@@ -191,7 +200,14 @@ async function enterApp() {
   loadClientPrefs();
   connectEvents();
   await Promise.all([refreshSessions(), refreshServers(), refreshRooms(), refreshUsers(), refreshTransfers()]);
-  if (state.tabs.size === 0) await openNewTab(); // first-run nicety
+  if (state.tabs.size === 0) {
+    if (state.user.role === 'owner') {
+      await openNewTab(); // first-run nicety
+    } else {
+      const shared = (state.sessionList || []).find((s) => s.kind === 'shared' && !s.exited);
+      if (shared) await attachToSession(shared.id);
+    }
+  }
   setActivePanel(state.activePanel);
 }
 
@@ -218,9 +234,22 @@ function saveClientPrefs() {
 
 /* ─────────────────────────── events channel ─────────────────────────── */
 function connectEvents() {
+  if (!state.user) return;
+  state.eventsWsIntentionalClose = false;
+  if (state.eventsReconnectTimer) { clearTimeout(state.eventsReconnectTimer); state.eventsReconnectTimer = null; }
+  if (state.eventsWs) {
+    const previous = state.eventsWs;
+    state.eventsWs = null;
+    try { previous.close(); } catch (_) {}
+  }
   const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(`${protocol}//${location.host}/ws/events`);
   state.eventsWs = ws;
+  let opened = false;
+  ws.onopen = () => {
+    opened = true;
+    state.eventsBackoffMs = 3000;
+  };
   ws.onmessage = (event) => {
     let msg; try { msg = JSON.parse(event.data); } catch { return; }
     switch (msg.event) {
@@ -239,12 +268,28 @@ function connectEvents() {
         refreshTransfers();
         if (msg.payload && msg.payload.status === 'done') toast(`Transfer complete: ${msg.payload.filename}`, 'success');
         break;
-      case 'viewer_dropped':
-        toast('A viewer was disconnected (slow connection)', 'warn');
-        break;
     }
   };
-  ws.onclose = () => { setTimeout(connectEvents, 3000); };
+  ws.onclose = (event) => {
+    if (state.eventsWs !== ws) return;
+    state.eventsWs = null;
+    if (state.eventsWsIntentionalClose || !state.user) return;
+    if (event.code === 4401 || event.code === 4403) return;
+    const delay = opened ? 3000 : state.eventsBackoffMs;
+    if (!opened) state.eventsBackoffMs = Math.min(state.eventsBackoffMs * 2, 30000);
+    state.eventsReconnectTimer = setTimeout(() => {
+      state.eventsReconnectTimer = null;
+      connectEvents();
+    }, delay);
+  };
+}
+
+function disconnectEvents() {
+  state.eventsWsIntentionalClose = true;
+  if (state.eventsReconnectTimer) { clearTimeout(state.eventsReconnectTimer); state.eventsReconnectTimer = null; }
+  const ws = state.eventsWs;
+  state.eventsWs = null;
+  if (ws) { try { ws.close(); } catch (_) {} }
 }
 
 function bumpOnline(username, delta) {
