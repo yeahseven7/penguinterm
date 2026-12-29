@@ -126,6 +126,8 @@ def firewall_status() -> str:
                     txt = (out.stdout + out.stderr).decode(errors="ignore").strip()
                     if txt:
                         return f"{cmd[0]}: {txt.splitlines()[0][:120]}"
+                except subprocess.TimeoutExpired:
+                    return f"{cmd[0]}: query timed out"
                 except (OSError, subprocess.SubprocessError):
                     continue
             return "No ufw/firewalld detected (or insufficient privileges to query)"

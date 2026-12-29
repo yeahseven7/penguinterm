@@ -10,6 +10,8 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from typing import TypedDict
 
 
@@ -22,14 +24,45 @@ class ShellInfo(TypedDict):
     icon: str  # 'windows' | 'linux' | 'shell'
 
 
+SHELL_CACHE_TTL_SECONDS = 60.0
+
+_cache_lock = threading.Lock()
+_cache: tuple[float, list[ShellInfo]] | None = None
+
+
 def _which(name: str) -> str | None:
     return shutil.which(name)
 
 
-def detect_shells() -> list[ShellInfo]:
-    if sys.platform == "win32":
-        return _detect_windows()
-    return _detect_posix()
+def _copy_shells(shells: list[ShellInfo]) -> list[ShellInfo]:
+    return [{**shell, "args": list(shell["args"])} for shell in shells]
+
+
+def invalidate_shell_cache() -> None:
+    """Drop cached detection results (call after installing/removing a shell)."""
+    global _cache
+    with _cache_lock:
+        _cache = None
+
+
+def detect_shells(max_age: float | None = None) -> list[ShellInfo]:
+    """Detect installed shells, caching successful results for a short TTL.
+
+    Empty results and detection errors are not cached, so a later call can
+    retry; use invalidate_shell_cache() to force fresh detection sooner.
+    """
+    global _cache
+    ttl = SHELL_CACHE_TTL_SECONDS if max_age is None else max_age
+    now = time.monotonic()
+    with _cache_lock:
+        if _cache is not None and now - _cache[0] < ttl:
+            return _copy_shells(_cache[1])
+    shells = _detect_windows() if sys.platform == "win32" else _detect_posix()
+    if shells:
+        with _cache_lock:
+            _cache = (time.monotonic(), _copy_shells(shells))
+        return _copy_shells(shells)
+    return shells
 
 
 def _detect_windows() -> list[ShellInfo]:

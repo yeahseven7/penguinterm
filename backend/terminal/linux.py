@@ -74,13 +74,6 @@ class LinuxPty(TerminalProcess):
                     os.waitpid(self._pid, os.WNOHANG)
                 except OSError:
                     pass
-                sig_done = False
-                # brief grace between signals handled by caller retry; keep it simple
-                if sig == signal.SIGHUP:
-                    import time as _time
-                    _time.sleep(0.15)
-                if sig_done:
-                    break
         if self._fd is not None:
             try:
                 os.close(self._fd)
