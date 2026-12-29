@@ -16,6 +16,8 @@
   "remote_cwd_jail_path": "",
 
   "compat_layer": false,
+  "probe_tls_verify": false,
+  "allow_private_server_hosts": false,
 
   "public_ip_service": "https://api.ipify.org",
   "relay_url": "",

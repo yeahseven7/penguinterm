@@ -604,9 +604,18 @@ async def servers_list(user: dict = Depends(require_role())):
 
 @app.post("/api/servers")
 async def servers_add(body: SaveServerBody, user: dict = Depends(require_role("owner", "editor"))):
-    server_id = rooms.add_saved_server(body.label, body.host, body.port,
+    host = (body.host or "").strip()
+    if not 1 <= int(body.port) <= 65535:
+        raise HTTPException(422, "Port must be between 1 and 65535")
+    try:
+        # Destinations are validated against the same policy as live probes;
+        # saved-server rows are never trusted as an SSRF exemption.
+        _validate_probe_host(host)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    server_id = rooms.add_saved_server(body.label, host, body.port,
                                        body.tls, body.username)
-    db.log("INFO", f"saved server '{body.label}' ({body.host}:{body.port}) added", "net")
+    db.log("INFO", f"saved server '{body.label}' ({host}:{body.port}) added", "net")
     return db.query_one("SELECT * FROM saved_servers WHERE id = ?", (server_id,))
 
 
@@ -636,38 +645,63 @@ async def servers_probe(body: ProbeServerBody,
     return await _probe(body.host, body.port, body.tls)
 
 
-def _saved_server_host_exists(host: str) -> bool:
-    database = globals().get("db")
-    if database is None:
-        return False
-    try:
-        return database.query_one(
-            "SELECT 1 FROM saved_servers WHERE host = ? LIMIT 1", (host,)
-        ) is not None
-    except Exception:
-        return False
+# Private ranges that are only permitted when the owner explicitly enables
+# "allow_private_server_hosts" (LAN, Tailscale 100.64.0.0/10, ZeroTier, IPv6 ULA).
+# Loopback, link-local, unspecified, multicast and other non-global ranges
+# (documentation, benchmarking, reserved) stay blocked even then.
+PRIVATE_SERVER_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fc00::/7"),
+)
 
 
-def _probe_destination_blocked(addresses: list[Any]) -> bool:
-    for address in addresses:
-        candidates = [address]
-        mapped = getattr(address, "ipv4_mapped", None)
-        if mapped is not None:
-            candidates.append(mapped)
-        if any(addr.is_loopback or addr.is_link_local or addr.is_unspecified
-               for addr in candidates):
+def _unmap_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address):
+    """Unwrap IPv4-mapped IPv6 so classification uses the IPv4 address."""
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped
+    return address
+
+
+def _probe_destination_blocked(addresses: list[Any], *, allow_private: bool) -> bool:
+    """True if any resolved address is prohibited for probing.
+
+    An address is allowed when it is globally routable, or (only with
+    allow_private) inside one of PRIVATE_SERVER_NETWORKS. Everything else —
+    including loopback, link-local, unspecified, multicast and IPv4-mapped
+    forms of those — is rejected.
+    """
+    for raw_address in addresses:
+        address = _unmap_address(raw_address)
+        if (address.is_loopback or address.is_link_local or address.is_unspecified
+                or address.is_multicast):
+            return True
+        if address.is_global:
+            continue
+        explicitly_allowed = allow_private and any(
+            address.version == network.version and address in network
+            for network in PRIVATE_SERVER_NETWORKS
+        )
+        if not explicitly_allowed:
             return True
     return False
 
 
-def _validate_probe_host(host: str) -> tuple[str, str | None, str | None]:
-    """Validate and resolve a probe host.
+def _validate_probe_host(host: str, *,
+                         allow_private: bool | None = None) -> tuple[str, str | None, str | None]:
+    """Validate and resolve a probe/server host.
 
     Returns (url_host, pinned_ip, sni_host). Literal IP hosts need no pinning
     (pinned_ip/sni_host are None); hostnames are resolved once here and the
     validated address is pinned for the actual connection so a second DNS
-    lookup cannot rebind the destination.
+    lookup cannot rebind the destination. Every resolved address must pass
+    the destination policy; the same policy applies to direct probes, save
+    time validation, and saved-server tests.
     """
+    if allow_private is None:
+        allow_private = bool(cfg.get("allow_private_server_hosts", False))
     value = (host or "").strip()
     if not value:
         raise ValueError("Host is required")
@@ -710,7 +744,7 @@ def _validate_probe_host(host: str) -> tuple[str, str | None, str | None]:
             if not addresses:
                 raise ValueError("Host could not be resolved")
         url_host = value
-    if _probe_destination_blocked(addresses) and not _saved_server_host_exists(value):
+    if _probe_destination_blocked(addresses, allow_private=allow_private):
         raise ValueError("Host destination is not allowed")
     if literal_host:
         return url_host, None, None
@@ -920,14 +954,15 @@ EDITABLE_SETTINGS = {
     "scrollback_lines", "max_sessions", "max_output_buffer",
     "restricted_mode", "allow_owner_full_shell", "remote_create_sessions",
     "remote_cwd_jail", "remote_cwd_jail_path",
-    "max_upload_bytes", "compat_layer", "probe_tls_verify",
+    "max_upload_bytes", "compat_layer", "probe_tls_verify", "allow_private_server_hosts",
     "public_ip_service", "relay_url", "tailscale_enabled", "zerotier_enabled",
     "session_idle_minutes", "log_level",
 }
 RESTART_REQUIRED = {"host", "port", "tls"}
 BOOL_SETTINGS = {
     "tls", "restricted_mode", "allow_owner_full_shell", "remote_create_sessions",
-    "compat_layer", "probe_tls_verify", "tailscale_enabled", "zerotier_enabled",
+    "compat_layer", "probe_tls_verify", "allow_private_server_hosts",
+    "tailscale_enabled", "zerotier_enabled",
 }
 INT_SETTINGS_RANGES = {
     "port": (1, 65535),

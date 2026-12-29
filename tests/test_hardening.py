@@ -86,24 +86,28 @@ def test_recent_logs_clamps_limit(db):
     assert len(db.recent_logs(100000)) == 3
 
 
-def test_probe_host_validation_rejects_dangerous_hosts(monkeypatch):
-    monkeypatch.setattr(main, "_saved_server_host_exists", lambda host: False)
+def test_probe_host_validation_rejects_dangerous_hosts():
     for bad in ("", "   ", "127.0.0.1", "localhost", "::1", "[::1]",
                 "169.254.1.1", "0.0.0.0", "host/evil", "user@host",
-                "host?x=1", "host#frag", "host name", "example.com:8443"):
+                "host?x=1", "host#frag", "host name", "example.com:8443",
+                "2001:db8::1", "192.168.1.20"):
         with pytest.raises(ValueError):
             main._validate_probe_host(bad)
-    assert main._validate_probe_host("2001:db8::1") == ("[2001:db8::1]", None, None)
-    assert main._validate_probe_host("192.168.1.20") == ("192.168.1.20", None, None)
+    assert main._validate_probe_host("2606:4700:4700::1111") == ("[2606:4700:4700::1111]", None, None)
+    assert main._validate_probe_host("93.184.216.34") == ("93.184.216.34", None, None)
 
 
-def test_probe_host_validation_allows_saved_loopback(monkeypatch):
-    monkeypatch.setattr(main, "_saved_server_host_exists", lambda host: host == "127.0.0.1")
-    assert main._validate_probe_host("127.0.0.1") == ("127.0.0.1", None, None)
+def test_probe_host_private_requires_explicit_opt_in():
+    assert main._validate_probe_host("192.168.1.20", allow_private=True) == ("192.168.1.20", None, None)
+    with pytest.raises(ValueError):
+        main._validate_probe_host("192.168.1.20", allow_private=False)
+    with pytest.raises(ValueError):
+        main._validate_probe_host("127.0.0.1", allow_private=True)
+    with pytest.raises(ValueError):
+        main._validate_probe_host("169.254.1.1", allow_private=True)
 
 
 def test_probe_hostname_pins_validated_address(monkeypatch):
-    monkeypatch.setattr(main, "_saved_server_host_exists", lambda host: False)
     monkeypatch.setattr(main.socket, "getaddrinfo", lambda *a, **kw: [
         (2, 1, 6, "", ("93.184.216.34", 0)),
         (2, 1, 6, "", ("93.184.216.35", 0)),
@@ -117,8 +121,7 @@ def test_probe_hostname_pins_validated_address(monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_probe_reports_rejected_host(monkeypatch):
-    monkeypatch.setattr(main, "_saved_server_host_exists", lambda host: False)
+async def test_probe_reports_rejected_host():
     result = await main._probe("127.0.0.1", 8443, False)
     assert result["reachable"] is False
     assert result["latency_ms"] is None

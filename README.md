@@ -353,6 +353,13 @@ Tailscale/ZeroTier interfaces in Diagnostics and shows them as connection
 options. This is the right choice for CGNAT connections (where port forwarding
 is impossible).
 
+Saved-server entries and reachability probes only accept globally routable
+destinations by default. To add or probe a LAN, Tailscale (100.64.0.0/10) or
+ZeroTier/ULA address, the server owner must explicitly enable
+`allow_private_server_hosts` in Server settings. Loopback, link-local,
+unspecified and multicast destinations are always rejected, regardless of that
+setting, and saved servers get no exemption from the probe checks.
+
 ### 3. Optional relay (self-hostable, last resort)
 
 If direct connection and private networking are both unavailable, run the
