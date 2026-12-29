@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import io
 import ipaddress
 import math
 import json
@@ -147,7 +148,7 @@ async def lifespan(app: FastAPI):
     db.log("INFO", f"PenguinTerm {__version__} starting (platform={sys.platform})", "server")
     yield
     db.log("INFO", "PenguinTerm shutting down", "server")
-    sessions.shutdown_all()
+    await asyncio.to_thread(sessions.shutdown_all)
     db.close()
 
 
@@ -664,7 +665,7 @@ async def rooms_delete(room_id: int, user: dict = Depends(require_role("owner"))
 # ---------------------------------------------------------------------------
 @app.get("/api/system")
 async def system_info(user: dict = Depends(require_role())):
-    shells = detect_shells()
+    shells = await asyncio.to_thread(detect_shells)
     return {
         "platform": sys.platform,
         "os_name": platform.system() or sys.platform,
@@ -680,7 +681,7 @@ async def system_info(user: dict = Depends(require_role())):
 
 @app.get("/api/shells")
 async def shells_list(user: dict = Depends(require_role())):
-    return {"shells": detect_shells()}
+    return {"shells": await asyncio.to_thread(detect_shells)}
 
 
 # ---------------------------------------------------------------------------
@@ -745,7 +746,7 @@ async def sessions_delete(session_id: str, user: dict = Depends(require_role()))
     session = sessions.get(session_id)
     if not session:
         raise HTTPException(404, "Session not found")
-    if not sessions.close(session, user):
+    if not await asyncio.to_thread(sessions.close, session, user):
         raise HTTPException(403, "Not allowed to close this session")
     return {"ok": True}
 
@@ -766,7 +767,7 @@ async def servers_add(body: SaveServerBody, user: dict = Depends(require_role("o
     try:
         # Destinations are validated against the same policy as live probes;
         # saved-server rows are never trusted as an SSRF exemption.
-        _validate_probe_host(host)
+        await asyncio.to_thread(_validate_probe_host, host)
     except ValueError as exc:
         raise HTTPException(422, str(exc))
     server_id = rooms.add_saved_server(body.label, host, body.port,
@@ -795,7 +796,7 @@ async def servers_test(server_id: int, user: dict = Depends(require_role("owner"
 async def servers_probe(body: ProbeServerBody,
                         user: dict = Depends(require_role("owner", "editor"))):
     try:
-        _validate_probe_host(body.host)
+        await asyncio.to_thread(_validate_probe_host, body.host)
     except ValueError as exc:
         raise HTTPException(422, str(exc))
     return await _probe(body.host, body.port, body.tls)
@@ -914,7 +915,7 @@ async def _probe(host: str, port: int, tls: bool) -> dict[str, Any]:
     import time as _time
 
     try:
-        url_host, pinned_ip, sni_host = _validate_probe_host(host)
+        url_host, pinned_ip, sni_host = await asyncio.to_thread(_validate_probe_host, host)
     except ValueError as exc:
         return {"reachable": False, "latency_ms": None, "detail": str(exc)}
     scheme = "https" if tls else "http"
@@ -951,7 +952,8 @@ async def _probe(host: str, port: int, tls: bool) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 @app.get("/api/diagnostics")
 async def diagnostics(user: dict = Depends(require_role("owner"))):
-    return collect_diagnostics(cfg, active_connections=len(ACTIVE_WS))
+    return await asyncio.to_thread(collect_diagnostics, cfg,
+                                   active_connections=len(ACTIVE_WS))
 
 
 @app.get("/api/logs")
@@ -983,6 +985,35 @@ async def transfers_delete(transfer_id: int, user: dict = Depends(require_role("
     return {"ok": True}
 
 
+def _detach_upload_stream(upload: UploadFile):
+    """Give the worker an independent handle detached from request cleanup.
+
+    Starlette closes UploadFile.file when the request finishes or is
+    cancelled; a worker thread still reading the original object would race
+    with that close. os.dup yields a separate descriptor that stays valid
+    until the worker closes its own handle.
+    """
+    try:
+        return os.fdopen(os.dup(upload.file.fileno()), "rb")
+    except (AttributeError, OSError):
+        return io.BytesIO(upload.file.read())
+
+
+async def _save_upload(upload: UploadFile, filename: str, **kwargs):
+    stream = _detach_upload_stream(upload)
+
+    def run_save():
+        try:
+            return transfers.save_stream(stream, filename, **kwargs)
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    return await asyncio.to_thread(run_save)
+
+
 @app.post("/api/transfer/upload")
 async def transfer_upload(request: Request, file: UploadFile = File(...),
                           user: dict = Depends(require_role())):
@@ -990,9 +1021,8 @@ async def transfer_upload(request: Request, file: UploadFile = File(...),
         raise HTTPException(403, "File transfer requires the editor role or above")
     expected = request.headers.get("X-Sha256")
     try:
-        result = transfers.save_stream(file.file, file.filename or "file",
-                                       peer="local-upload",
-                                       expected_sha256=expected)
+        result = await _save_upload(file, file.filename or "file",
+                                    peer="local-upload", expected_sha256=expected)
     except ValueError as exc:
         raise HTTPException(422, str(exc))
     return result
@@ -1007,8 +1037,8 @@ async def transfer_receive(request: Request, file: UploadFile = File(...),
     peer = f"{user['username']}@{client_ip(request)}"
     expected = request.headers.get("X-Sha256")
     try:
-        result = transfers.save_stream(file.file, file.filename or "file",
-                                       peer=peer, expected_sha256=expected)
+        result = await _save_upload(file, file.filename or "file",
+                                    peer=peer, expected_sha256=expected)
     except ValueError as exc:
         raise HTTPException(422, str(exc))
     db.log("INFO", f"received {result['filename']} from peer {peer}", "transfer")
@@ -1030,7 +1060,7 @@ async def transfer_download(path: str | None = None, transfer_id: int | None = N
     if target is None:
         raise HTTPException(403, "Path is outside the allowed transfer/shared roots")
 
-    sha = transfers.sha256_file(target)
+    sha = await asyncio.to_thread(transfers.sha256_file, target)
     filename = sanitize_filename(target.name)
 
     def iterfile():
@@ -1172,8 +1202,7 @@ async def settings_put(body: SettingsPatch, user: dict = Depends(require_role("o
             "settings": {k: cfg.get(k) for k in sorted(EDITABLE_SETTINGS)}}
 
 
-@app.get("/api/server/status")
-async def server_status(user: dict = Depends(require_role("owner"))):
+def _resource_usage() -> dict[str, Any]:
     resource = {"cpu_percent": None, "memory_mb": None, "threads": None}
     try:
         import psutil
@@ -1185,6 +1214,12 @@ async def server_status(user: dict = Depends(require_role("owner"))):
         }
     except Exception:
         pass
+    return resource
+
+
+@app.get("/api/server/status")
+async def server_status(user: dict = Depends(require_role("owner"))):
+    resource = await asyncio.to_thread(_resource_usage)
     return {
         "status": "running",
         "version": __version__,

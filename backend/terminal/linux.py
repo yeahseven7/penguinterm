@@ -9,6 +9,7 @@ import struct
 import fcntl
 import termios
 import threading
+import time
 
 from .base import TerminalProcess
 
@@ -60,26 +61,44 @@ class LinuxPty(TerminalProcess):
         except OSError:
             pass
 
+    TERMINATE_GRACE_SECONDS = 0.15
+    KILL_GRACE_SECONDS = 0.05
+
+    def _send_signal(self, sig: int) -> bool:
+        try:
+            os.killpg(self._pid, sig)
+            return True
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                os.kill(self._pid, sig)
+                return True
+            except OSError:
+                return False
+
+    def _wait_for_exit(self, timeout: float) -> bool:
+        """Non-blocking reap loop; returns True once the child is reaped."""
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                pid, _status = os.waitpid(self._pid, os.WNOHANG)
+            except OSError:
+                return True  # already reaped or not our child
+            if pid == self._pid:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
+
     def terminate(self) -> None:
-        if self._pid:
-            for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGKILL):
-                try:
-                    os.killpg(self._pid, sig)
-                except (ProcessLookupError, PermissionError, OSError):
-                    try:
-                        os.kill(self._pid, sig)
-                    except OSError:
-                        break
-                try:
-                    os.waitpid(self._pid, os.WNOHANG)
-                except OSError:
-                    pass
-                sig_done = False
-                # brief grace between signals handled by caller retry; keep it simple
-                if sig == signal.SIGHUP:
-                    import time as _time
-                    _time.sleep(0.15)
-                if sig_done:
+        if self._pid and not self._wait_for_exit(0):
+            for sig, grace in (
+                (signal.SIGHUP, self.TERMINATE_GRACE_SECONDS),
+                (signal.SIGTERM, self.TERMINATE_GRACE_SECONDS),
+                (signal.SIGKILL, self.KILL_GRACE_SECONDS),
+            ):
+                if not self._send_signal(sig):
+                    break
+                if self._wait_for_exit(grace):
                     break
         if self._fd is not None:
             try:

@@ -18,6 +18,7 @@ Design:
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import ipaddress
 import os
@@ -247,7 +248,7 @@ class TransferService:
 
         if not 1 <= int(port) <= 65535:
             raise ValueError("Peer port must be between 1 and 65535")
-        host, pinned_ip = self.validate_peer_host(host)
+        host, pinned_ip = await asyncio.to_thread(self.validate_peer_host, host)
         scheme = "https" if tls else "http"
         base = f"{scheme}://{host}:{port}"
         verify = False if tls else True  # self-signed by default; user opted in via 'tls'
@@ -257,7 +258,7 @@ class TransferService:
         if size > max_bytes:
             raise ValueError(f"File exceeds the {max_bytes}-byte limit")
 
-        digest = self.sha256_file(source)
+        digest = await asyncio.to_thread(self.sha256_file, source)
 
         transport = PinnedHttpxTransport(host, pinned_ip, port, verify=verify)
         async with httpx.AsyncClient(base_url=base, verify=verify, timeout=30,

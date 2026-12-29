@@ -250,7 +250,7 @@ class SessionManager:
     def _evict_exited(self) -> None:
         for session in list(self.sessions.values()):
             if session.exited and not session.subscribers:
-                self.close(session)
+                self._finalize_exited(session)
 
     def _reap_idle(self) -> None:
         minutes = float(self.cfg.get("session_idle_minutes", 0) or 0)
@@ -384,7 +384,7 @@ class SessionManager:
         if sub._key is not None:
             session.subscribers.pop(sub._key, None)
         if session.exited and not session.subscribers:
-            self.close(session)
+            self._finalize_exited(session)
 
     def broadcast_viewers(self, session: Session) -> None:
         viewers = [{"username": s.username, "role": s.role}
@@ -425,6 +425,14 @@ class SessionManager:
         session.cols, session.rows = cols, rows
         session.process.resize(rows, cols)
 
+    def _finalize_exited(self, session: Session) -> None:
+        """Drop an already-exited session's bookkeeping without terminating."""
+        self.sessions.pop(session.id, None)
+        for key, sub in list(session.subscribers.items()):
+            self._offer(session, key, sub, None)
+        if session.kind == "shared":
+            events_bus.publish("session_closed", {"id": session.id, "kind": "shared"})
+
     def close(self, session: Session, user: dict[str, Any] | None = None) -> bool:
         if user is not None and int(user["id"]) != session.created_by and user["role"] != "owner":
             return False
@@ -432,11 +440,7 @@ class SessionManager:
             session.process.terminate()
         except Exception:
             pass
-        self.sessions.pop(session.id, None)
-        for key, sub in list(session.subscribers.items()):
-            self._offer(session, key, sub, None)
-        if session.kind == "shared":
-            events_bus.publish("session_closed", {"id": session.id, "kind": "shared"})
+        self._finalize_exited(session)
         return True
 
     # ------------------------------------------------------------------
