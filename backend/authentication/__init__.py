@@ -13,6 +13,8 @@ and invites, so approval is inherent.
 """
 from __future__ import annotations
 
+import asyncio
+import os
 import time
 from typing import Any
 
@@ -20,6 +22,31 @@ from fastapi import Header, HTTPException, Request
 
 from .. import security
 from ..db import Database
+
+# Cap how many PBKDF2 jobs can run at once (independent of request volume).
+PASSWORD_HASH_CONCURRENCY = max(2, os.cpu_count() or 1)
+
+_hash_gate: tuple[asyncio.AbstractEventLoop, asyncio.Semaphore] | None = None
+
+
+def _password_hash_semaphore() -> asyncio.Semaphore:
+    global _hash_gate
+    loop = asyncio.get_running_loop()
+    if _hash_gate is None or _hash_gate[0] is not loop:
+        _hash_gate = (loop, asyncio.Semaphore(PASSWORD_HASH_CONCURRENCY))
+    return _hash_gate[1]
+
+
+async def run_auth_operation(func, *args, **kwargs):
+    """Run a synchronous auth operation (PBKDF2 hash/verify) off the event loop.
+
+    The call runs in the default thread pool while a per-loop semaphore caps
+    concurrent PBKDF2 work, so a burst of login requests cannot occupy the
+    whole pool or block unrelated coroutines. Callers apply the login rate
+    limiter before reaching this point.
+    """
+    async with _password_hash_semaphore():
+        return await asyncio.to_thread(func, *args, **kwargs)
 
 
 class AuthService:
