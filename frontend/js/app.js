@@ -858,6 +858,7 @@ const CONFIG_FIELDS = [
   { key: 'remote_create_sessions', label: 'Editors may create sessions on this host', type: 'checkbox' },
   { key: 'remote_cwd_jail', label: 'Remote cwd jail', type: 'select', options: [['home', "Server owner's home"], ['none', 'No jail (not recommended)'], ['path', 'Custom path']] },
   { key: 'compat_layer', label: 'Compat layer (Linux↔Windows muscle memory)', type: 'checkbox' },
+  { key: 'probe_tls_verify', label: 'Verify TLS certificates when probing servers', type: 'checkbox' },
   { key: 'max_upload_bytes', label: 'Max upload bytes', type: 'number' },
   { key: 'max_sessions', label: 'Max sessions', type: 'number' },
   { key: 'scrollback_lines', label: 'Scrollback lines', type: 'number' },

@@ -40,11 +40,11 @@ def test_rate_limit_login_window_and_pruning(monkeypatch):
         assert main.rate_limit_login("ip:user") is True
         assert len(main._login_attempts["ip:user"]) == 1
 
-        stale_ts = clock[0] - main.LOGIN_WINDOW_SECONDS - 1
         for i in range(main.LOGIN_ATTEMPTS_MAX_KEYS + 1):
-            main._login_attempts[f"stale:{i}"] = [stale_ts]
-        assert main.rate_limit_login("ip:user") is True
-        assert not any(k.startswith("stale:") for k in main._login_attempts)
+            assert main.rate_limit_login(f"fresh:{i}") is True
+        assert len(main._login_attempts) <= main.LOGIN_ATTEMPTS_MAX_KEYS
+        assert "fresh:0" not in main._login_attempts
+        assert "ip:user" not in main._login_attempts or len(main._login_attempts) == main.LOGIN_ATTEMPTS_MAX_KEYS
     finally:
         main._login_attempts.clear()
 
@@ -75,13 +75,27 @@ def test_probe_host_validation_rejects_dangerous_hosts(monkeypatch):
                 "host?x=1", "host#frag", "host name", "example.com:8443"):
         with pytest.raises(ValueError):
             main._validate_probe_host(bad)
-    assert main._validate_probe_host("2001:db8::1") == "[2001:db8::1]"
-    assert main._validate_probe_host("192.168.1.20") == "192.168.1.20"
+    assert main._validate_probe_host("2001:db8::1") == ("[2001:db8::1]", None, None)
+    assert main._validate_probe_host("192.168.1.20") == ("192.168.1.20", None, None)
 
 
 def test_probe_host_validation_allows_saved_loopback(monkeypatch):
     monkeypatch.setattr(main, "_saved_server_host_exists", lambda host: host == "127.0.0.1")
-    assert main._validate_probe_host("127.0.0.1") == "127.0.0.1"
+    assert main._validate_probe_host("127.0.0.1") == ("127.0.0.1", None, None)
+
+
+def test_probe_hostname_pins_validated_address(monkeypatch):
+    monkeypatch.setattr(main, "_saved_server_host_exists", lambda host: False)
+    monkeypatch.setattr(main.socket, "getaddrinfo", lambda *a, **kw: [
+        (2, 1, 6, "", ("93.184.216.34", 0)),
+        (2, 1, 6, "", ("93.184.216.35", 0)),
+    ])
+    assert main._validate_probe_host("example.com") == ("example.com", "93.184.216.34", "example.com")
+    monkeypatch.setattr(main.socket, "getaddrinfo", lambda *a, **kw: [
+        (2, 1, 6, "", ("127.0.0.1", 0)),
+    ])
+    with pytest.raises(ValueError):
+        main._validate_probe_host("rebind.example")
 
 
 @pytest.mark.anyio
@@ -97,6 +111,7 @@ def test_validate_setting():
     main.validate_setting("tls", True)
     main.validate_setting("port", 8443)
     main.validate_setting("remote_cwd_jail", "home")
+    main.validate_setting("probe_tls_verify", True)
     for key, value in [("tls", "yes"), ("port", "abc"), ("port", 0),
                        ("port", 70000), ("max_sessions", -1),
                        ("max_upload_bytes", -1), ("remote_cwd_jail", "root"),

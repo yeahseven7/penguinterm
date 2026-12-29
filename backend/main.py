@@ -10,6 +10,7 @@ import argparse
 import asyncio
 import contextlib
 import ipaddress
+from collections import OrderedDict
 import json
 import os
 import platform
@@ -35,7 +36,7 @@ from .config import get_config, project_root, Config
 from .db import Database
 from .events import events_bus
 from .file_transfer import TransferService, resolve_download_path, sanitize_filename
-from .file_transfer.service import transfer_payload_path
+from .file_transfer.service import PinnedHttpxTransport, transfer_payload_path
 from .multiplayer import RoomService
 from .networking.diagnostics import collect_diagnostics
 from .permissions import can_transfer_files
@@ -53,10 +54,10 @@ sessions: SessionManager
 START_TIME = time.time()
 ACTIVE_WS: set[WebSocket] = set()
 ACTIVE_WS_USERS: dict[WebSocket, int] = {}
-_login_attempts: dict[str, list[float]] = {}
+_login_attempts: OrderedDict[str, list[float]] = OrderedDict()
 LOGIN_WINDOW_SECONDS = 60
 LOGIN_MAX_ATTEMPTS = 10
-LOGIN_ATTEMPTS_MAX_KEYS = 1024
+LOGIN_ATTEMPTS_MAX_KEYS = 4096
 
 
 @contextlib.asynccontextmanager
@@ -276,14 +277,13 @@ def rate_limit_login(key: str) -> bool:
         _login_attempts.pop(key, None)
     if len(attempts) >= LOGIN_MAX_ATTEMPTS:
         _login_attempts[key] = attempts
+        _login_attempts.move_to_end(key)
         return False
     attempts.append(now)
     _login_attempts[key] = attempts
-    if len(_login_attempts) > LOGIN_ATTEMPTS_MAX_KEYS:
-        stale = [k for k, stamps in _login_attempts.items()
-                 if not any(now - t < LOGIN_WINDOW_SECONDS for t in stamps)]
-        for stale_key in stale:
-            _login_attempts.pop(stale_key, None)
+    _login_attempts.move_to_end(key)
+    while len(_login_attempts) > LOGIN_ATTEMPTS_MAX_KEYS:
+        _login_attempts.popitem(last=False)
     return True
 
 
@@ -651,7 +651,14 @@ def _probe_destination_blocked(addresses: list[Any]) -> bool:
     return False
 
 
-def _validate_probe_host(host: str) -> str:
+def _validate_probe_host(host: str) -> tuple[str, str | None, str | None]:
+    """Validate and resolve a probe host.
+
+    Returns (url_host, pinned_ip, sni_host). Literal IP hosts need no pinning
+    (pinned_ip/sni_host are None); hostnames are resolved once here and the
+    validated address is pinned for the actual connection so a second DNS
+    lookup cannot rebind the destination.
+    """
     value = (host or "").strip()
     if not value:
         raise ValueError("Host is required")
@@ -671,10 +678,13 @@ def _validate_probe_host(host: str) -> str:
             raise ValueError("Invalid host")
         addresses = [address]
         url_host = f"[{literal}]"
+        literal_host = True
     else:
         try:
             addresses = [ipaddress.ip_address(value)]
+            literal_host = True
         except ValueError:
+            literal_host = False
             try:
                 infos = socket.getaddrinfo(value, None, type=socket.SOCK_STREAM)
             except OSError as exc:
@@ -693,7 +703,10 @@ def _validate_probe_host(host: str) -> str:
         url_host = value
     if _probe_destination_blocked(addresses) and not _saved_server_host_exists(value):
         raise ValueError("Host destination is not allowed")
-    return url_host
+    if literal_host:
+        return url_host, None, None
+    pinned = sorted(addresses, key=lambda item: (item.version, int(item)))[0]
+    return url_host, str(pinned), value
 
 
 async def _probe(host: str, port: int, tls: bool) -> dict[str, Any]:
@@ -702,14 +715,20 @@ async def _probe(host: str, port: int, tls: bool) -> dict[str, Any]:
     import time as _time
 
     try:
-        url_host = _validate_probe_host(host)
+        url_host, pinned_ip, sni_host = _validate_probe_host(host)
     except ValueError as exc:
         return {"reachable": False, "latency_ms": None, "detail": str(exc)}
     scheme = "https" if tls else "http"
     url = f"{scheme}://{url_host}:{int(port)}/api/health"
+    verify = bool(cfg.get("probe_tls_verify", False)) if tls else True
+    client_kwargs: dict[str, Any] = {"timeout": 5, "follow_redirects": False,
+                                     "trust_env": False, "verify": verify}
+    if pinned_ip and sni_host:
+        client_kwargs["transport"] = PinnedHttpxTransport(sni_host, pinned_ip,
+                                                          int(port), verify=verify)
     started = _time.time()
     try:
-        async with httpx.AsyncClient(verify=False if tls else True, timeout=5) as client:
+        async with httpx.AsyncClient(**client_kwargs) as client:
             resp = await client.get(url)
         elapsed = int((_time.time() - started) * 1000)
         if resp.status_code == 200:
@@ -892,14 +911,14 @@ EDITABLE_SETTINGS = {
     "scrollback_lines", "max_sessions", "max_output_buffer",
     "restricted_mode", "allow_owner_full_shell", "remote_create_sessions",
     "remote_cwd_jail", "remote_cwd_jail_path",
-    "max_upload_bytes", "compat_layer",
+    "max_upload_bytes", "compat_layer", "probe_tls_verify",
     "public_ip_service", "relay_url", "tailscale_enabled", "zerotier_enabled",
     "session_idle_minutes", "log_level",
 }
 RESTART_REQUIRED = {"host", "port", "tls"}
 BOOL_SETTINGS = {
     "tls", "restricted_mode", "allow_owner_full_shell", "remote_create_sessions",
-    "compat_layer", "tailscale_enabled", "zerotier_enabled",
+    "compat_layer", "probe_tls_verify", "tailscale_enabled", "zerotier_enabled",
 }
 INT_SETTINGS_RANGES = {
     "port": (1, 65535),

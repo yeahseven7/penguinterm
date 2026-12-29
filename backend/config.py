@@ -57,6 +57,7 @@ DEFAULTS: dict[str, Any] = {
     "remote_cwd_jail_path": "",
     # compatibility layer
     "compat_layer": False,            # optional Linux<->Windows command aliases
+    "probe_tls_verify": False,        # verify TLS certs when probing servers (self-signed inflates fail)
     # networking helpers
     "public_ip_service": "https://api.ipify.org",
     "relay_url": "",                  # optional self-hosted relay, e.g. wss://relay.example.com/ws
