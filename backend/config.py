@@ -14,6 +14,7 @@ import sys
 import secrets
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 APP_NAME = "PenguinTerm"
 APP_VERSION = "1.0.0"
@@ -62,6 +63,7 @@ DEFAULTS: dict[str, Any] = {
     "allow_private_server_hosts": False,  # opt in to LAN/Tailscale/ULA saved servers (loopback stays blocked)
     # reverse proxy / client identity (empty = never trust forwarded headers)
     "trusted_proxies": [],            # list of proxy IPs/CIDRs allowed to set X-Forwarded-For
+    "websocket_allowed_origins": [],  # extra browser Origins allowed to open WebSockets
     # networking helpers
     "public_ip_service": "https://api.ipify.org",
     "relay_url": "",                  # optional self-hosted relay, e.g. wss://relay.example.com/ws
@@ -99,6 +101,39 @@ def parse_trusted_proxies(value: Any) -> tuple[ipaddress.IPv4Network | ipaddress
     return tuple(networks)
 
 
+def parse_allowed_origins(value: Any) -> tuple[str, ...]:
+    """Validate websocket_allowed_origins into canonical http(s) origins.
+
+    Each entry must be an explicit origin (scheme://host[:port]); paths,
+    queries, credentials and wildcards are rejected so a malformed config
+    fails loudly instead of silently allowing or widening WebSocket origins.
+    """
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise ValueError("websocket_allowed_origins must be a list of http(s) origins")
+    origins: list[str] = []
+    for entry in value:
+        if not isinstance(entry, str) or not entry.strip():
+            raise ValueError(f"Invalid websocket_allowed_origins entry: {entry!r}")
+        candidate = entry.strip()
+        try:
+            parsed = urlsplit(candidate)
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError(f"Invalid websocket_allowed_origins entry: {entry!r}") from exc
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"Invalid websocket_allowed_origins entry: {entry!r}")
+        if (parsed.username or parsed.password or parsed.path not in ("", "/")
+                or parsed.query or parsed.fragment):
+            raise ValueError(f"Invalid websocket_allowed_origins entry: {entry!r}")
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname.lower()
+        bracketed = f"[{host}]" if ":" in host else host
+        default_port = 443 if scheme == "https" else 80
+        netloc = bracketed if port in (None, default_port) else f"{bracketed}:{port}"
+        origins.append(f"{scheme}://{netloc}")
+    return tuple(origins)
+
+
 class Config:
     def __init__(self, path: Path | None = None):
         self.path = path or (data_dir() / "config.json")
@@ -115,6 +150,7 @@ class Config:
                     pass
         try:
             parse_trusted_proxies(self._values.get("trusted_proxies", []))
+            parse_allowed_origins(self._values.get("websocket_allowed_origins", []))
         except ValueError as exc:
             raise ValueError(f"Invalid configuration in {self.path}: {exc}") from exc
         # Ensure a stable install token exists (used for relay rendezvous).

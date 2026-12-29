@@ -58,8 +58,10 @@ async def main() -> None:
         print("       session id:", sid, "| shell:", session["shell_name"], "| restricted:", session["restricted"])
 
         # terminal I/O over websocket
-        uri = f"{WS_BASE}/ws/term/{sid}?token={token}"
-        async with websockets.connect(uri, max_size=8 * 1024 * 1024) as ws:
+        uri = f"{WS_BASE}/ws/term/{sid}"
+        async with websockets.connect(
+                uri, max_size=8 * 1024 * 1024,
+                additional_headers={"Cookie": f"pt_token={token}", "Origin": BASE}) as ws:
             marker = "PT-SMOKE-" + str(int(time.time()))
             cmd = f"echo {marker}\r\n".encode()
             output = bytearray()

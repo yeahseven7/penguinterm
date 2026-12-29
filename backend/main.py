@@ -11,10 +11,12 @@ import asyncio
 import contextlib
 import io
 import ipaddress
+import logging
 import math
 import json
 import os
 import platform
+import re
 import socket
 import sys
 import threading
@@ -22,6 +24,7 @@ import time
 from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import (
     Depends, FastAPI, File, Header, HTTPException, Request, UploadFile,
@@ -133,6 +136,7 @@ _login_gate_lock = threading.Lock()
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI):
     global db, auth, rooms, transfers, sessions
+    install_log_redaction()
     db = Database(cfg.db_path)
     auth = AuthService(db)
     rooms = RoomService(db)
@@ -317,14 +321,102 @@ def token_from_request(request: Request,
     return request.cookies.get("pt_token", "")
 
 
+_TOKEN_QUERY_RE = re.compile(
+    r"(?i)([?&](?:token|access_token|pt_token|auth|key|secret)=)[^&\s\"']*"
+)
+
+
+def redact_sensitive_urls(value: str) -> str:
+    """Replace token-like query parameter values before they can be logged."""
+    return _TOKEN_QUERY_RE.sub(r"\1[REDACTED]", value)
+
+
+class _RedactTokenFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = redact_sensitive_urls(record.msg)
+        if isinstance(record.args, tuple):
+            record.args = tuple(redact_sensitive_urls(arg) if isinstance(arg, str) else arg
+                                for arg in record.args)
+        elif isinstance(record.args, dict):
+            record.args = {key: redact_sensitive_urls(arg) if isinstance(arg, str) else arg
+                           for key, arg in record.args.items()}
+        return True
+
+
+def install_log_redaction() -> None:
+    """Attach the token-redacting filter to Uvicorn's loggers (idempotent)."""
+    for logger_name in ("uvicorn.access", "uvicorn.error"):
+        logger = logging.getLogger(logger_name)
+        if not any(isinstance(existing, _RedactTokenFilter) for existing in logger.filters):
+            logger.addFilter(_RedactTokenFilter())
+
+
 def ws_token(ws: WebSocket) -> str:
-    token = ws.query_params.get("token", "")
-    if token:
-        return token
+    """WebSocket session token from the HttpOnly cookie only.
+
+    Query-string credentials are deliberately not accepted: URLs end up in
+    access logs, proxy logs and browser history.
+    """
     return ws.cookies.get("pt_token", "")
 
 
+def _normalize_origin(value: str) -> str | None:
+    try:
+        parsed = urlsplit(value.strip())
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    if (parsed.username or parsed.password or parsed.path not in ("", "/")
+            or parsed.query or parsed.fragment):
+        return None
+    host = parsed.hostname.lower()
+    bracketed = f"[{host}]" if ":" in host else host
+    default_port = 443 if scheme == "https" else 80
+    netloc = bracketed if port in (None, default_port) else f"{bracketed}:{port}"
+    return f"{scheme}://{netloc}"
+
+
+def _origin_allowed(ws: WebSocket) -> bool:
+    """Validate the browser Origin of a WebSocket handshake.
+
+    Accepts the same-host Origin (Host header must be preserved by reverse
+    proxies) or an exact match from websocket_allowed_origins. Missing or
+    malformed Origins are rejected to prevent cross-site WebSocket hijacking.
+    """
+    origin = ws.headers.get("origin")
+    if not origin:
+        return False
+    normalized = _normalize_origin(origin)
+    if normalized is None:
+        return False
+    allowed = {_normalize_origin(str(item))
+               for item in cfg.get("websocket_allowed_origins", [])}
+    if normalized in allowed:
+        return True
+
+    host_header = ws.headers.get("host", "").strip()
+    if not host_header:
+        return False
+    try:
+        parsed_origin = urlsplit(origin)
+        parsed_host = urlsplit("//" + host_header)
+    except ValueError:
+        return False
+    if not parsed_origin.hostname or not parsed_host.hostname:
+        return False
+    if parsed_origin.hostname.lower() != parsed_host.hostname.lower():
+        return False
+    origin_port = parsed_origin.port or (443 if parsed_origin.scheme.lower() == "https" else 80)
+    return parsed_host.port in (None, origin_port)
+
+
 async def authenticate_ws(ws: WebSocket) -> dict[str, Any] | None:
+    if "token" in ws.query_params or "access_token" in ws.query_params:
+        return None
     return auth.authenticate(ws_token(ws))
 
 
@@ -1273,6 +1365,12 @@ _events_online: dict[str, int] = {}
 
 
 async def _ws_require_user(ws: WebSocket) -> dict[str, Any] | None:
+    if "token" in ws.query_params or "access_token" in ws.query_params:
+        await ws.close(code=4401)
+        return None
+    if not _origin_allowed(ws):
+        await ws.close(code=4403)
+        return None
     user = await authenticate_ws(ws)
     if not user or user.get("status") != "active":
         await ws.close(code=4401)
@@ -1487,6 +1585,7 @@ def main() -> None:
 
     import uvicorn
 
+    install_log_redaction()
     ssl_kwargs: dict[str, Any] = {}
     if tls_enabled:
         from .tls import ensure_self_signed

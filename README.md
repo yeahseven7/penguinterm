@@ -363,6 +363,17 @@ or safely append `X-Forwarded-For` rather than passing through client-supplied
 values. Invalid `trusted_proxies` entries abort configuration loading with an
 error instead of being ignored.
 
+WebSocket connections authenticate only through the HttpOnly `pt_token` cookie;
+tokens in query strings are rejected. The proxy must forward cookies and
+preserve the `Host` and `Origin` headers (Caddy and nginx do this by default)
+so same-origin validation succeeds. If the browser reaches the app through an
+origin that differs from the backend `Host`, list it explicitly in
+`websocket_allowed_origins`:
+
+```json
+{ "websocket_allowed_origins": ["https://app.example.com"] }
+```
+
 ### 2. Private networking (CGNAT-friendly, no forwarding)
 
 Install **Tailscale** (recommended) or **ZeroTier** on both machines. No port
@@ -463,7 +474,11 @@ Remote shell access is powerful. PenguinTerm's posture, honestly stated:
    sliding window; the limiter is per process, so multiple workers each
    enforce independent limits. Password hashing runs off the event loop behind
    bounded admission (concurrency and queue caps), and setup/invite requests
-   are validated before any PBKDF2 work.
+   are validated before any PBKDF2 work. WebSocket connections authenticate
+   from the HttpOnly session cookie only — query-string tokens are rejected —
+   and the handshake `Origin` must match the request `Host` or
+   `websocket_allowed_origins`. Token-like query parameters are redacted from
+   Uvicorn access/error logs.
 2. **Restricted mode (default on for remote/non-owner sessions).**
    - Environment scrubbing (secrets like `*TOKEN*`/`*KEY*` are removed).
    - **PATH shims and command classification are defense-in-depth only.**

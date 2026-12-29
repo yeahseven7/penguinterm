@@ -144,7 +144,9 @@ def _wait_for(predicate, timeout=2.0):
 def test_ws_events_disconnect_cleans_up_tracking():
     with TestClient(main.app) as client:
         token = _owner_token(client)
-        with client.websocket_connect(f"/ws/events?token={token}") as ws:
+        client.cookies.clear()
+        ws_headers = {"cookie": f"pt_token={token}", "origin": "http://testserver"}
+        with client.websocket_connect("/ws/events", headers=ws_headers) as ws:
             hello = ws.receive_json()
             assert hello["event"] == "hello"
             assert len(main.ACTIVE_WS) == 1
@@ -172,9 +174,12 @@ def test_ws_events_presence_counts_across_connections(monkeypatch):
         login = client.post("/api/auth/login", json={"username": "viewer1", "password": "password123"})
         assert login.status_code == 200, login.text
         viewer_token = login.json()["token"]
+        client.cookies.clear()
+        owner_headers = {"cookie": f"pt_token={owner_token}", "origin": "http://testserver"}
+        viewer_headers = {"cookie": f"pt_token={viewer_token}", "origin": "http://testserver"}
 
-        with client.websocket_connect(f"/ws/events?token={owner_token}") as owner_ws, \
-                client.websocket_connect(f"/ws/events?token={viewer_token}") as viewer_ws:
+        with client.websocket_connect("/ws/events", headers=owner_headers) as owner_ws, \
+                client.websocket_connect("/ws/events", headers=viewer_headers) as viewer_ws:
             assert owner_ws.receive_json()["event"] == "hello"
             assert viewer_ws.receive_json()["event"] == "hello"
             assert main._events_online.get("owner") == 1
