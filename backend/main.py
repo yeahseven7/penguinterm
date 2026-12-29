@@ -34,7 +34,7 @@ from pydantic import BaseModel, Field
 from . import __version__
 from .authentication import AuthService, PasswordHashBusy, require_role, run_auth_operation
 from .compat import translate_line, ensure_compat_shims
-from .config import get_config, project_root, Config
+from .config import get_config, parse_trusted_proxies, project_root, Config
 from .db import Database
 from .events import events_bus
 from .file_transfer import TransferService, resolve_download_path, sanitize_filename
@@ -336,11 +336,6 @@ def close_user_websockets(user_id: int) -> None:
                 pass
 
 
-def client_ip(request_or_ws) -> str:
-    client = getattr(request_or_ws, "client", None)
-    return client.host if client else "unknown"
-
-
 def normalize_client_ip(value: str) -> str:
     """Canonicalize an IP for limiter keys (unwraps IPv4-mapped IPv6)."""
     raw = (value or "").strip()
@@ -354,6 +349,74 @@ def normalize_client_ip(value: str) -> str:
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
         address = address.ipv4_mapped
     return str(address)
+
+
+def _is_trusted_proxy(ip_text: str, networks) -> bool:
+    try:
+        address = ipaddress.ip_address(ip_text)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return any(address.version == network.version and address in network
+               for network in networks)
+
+
+def _forwarded_for_values(request_or_ws) -> list[str]:
+    headers = getattr(request_or_ws, "headers", None)
+    if headers is None:
+        return []
+    getlist = getattr(headers, "getlist", None)
+    if callable(getlist):
+        return [str(value) for value in getlist("x-forwarded-for")]
+    get = getattr(headers, "get", None)
+    if callable(get):
+        value = get("x-forwarded-for")
+        return [str(value)] if value else []
+    return []
+
+
+def resolve_client_ip(request_or_ws, trusted_proxies=()) -> str:
+    """Resolve the effective client IP for an HTTP request or WebSocket.
+
+    The direct peer is always normalized first. X-Forwarded-For is consulted
+    only when that peer is inside the configured trusted_proxies networks. The
+    chain is walked right to left, skipping trusted proxy hops; the first
+    untrusted address is the effective client. Malformed or empty header hops
+    safely fall back to the direct peer. X-Real-IP and similar headers are
+    deliberately ignored.
+    """
+    peer = getattr(request_or_ws, "client", None)
+    direct = normalize_client_ip(getattr(peer, "host", None))
+    networks = parse_trusted_proxies(trusted_proxies)
+    if not networks or not _is_trusted_proxy(direct, networks):
+        return direct
+
+    raw = ",".join(_forwarded_for_values(request_or_ws)).strip()
+    if not raw:
+        return direct
+
+    hops: list[str] = []
+    for part in raw.split(","):
+        token = part.strip()
+        if not token:
+            return direct
+        try:
+            ipaddress.ip_address(token)
+        except ValueError:
+            return direct
+        hops.append(normalize_client_ip(token))
+
+    chain = hops + [direct]
+    index = len(chain) - 1
+    while index > 0 and _is_trusted_proxy(chain[index], networks):
+        index -= 1
+    return chain[index]
+
+
+def client_ip(request_or_ws) -> str:
+    """Effective client IP using this server's trusted_proxies configuration."""
+    return resolve_client_ip(request_or_ws, cfg.get("trusted_proxies", []))
 
 
 def check_login_rate_limits(ip: str, username: str,
