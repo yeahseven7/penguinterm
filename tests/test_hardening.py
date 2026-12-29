@@ -49,6 +49,24 @@ def test_rate_limit_login_window_and_pruning(monkeypatch):
         main._login_attempts.clear()
 
 
+def test_rate_limit_prefers_dropping_expired_buckets(monkeypatch):
+    clock = [2_000.0]
+    monkeypatch.setattr(main.time, "time", lambda: clock[0])
+    main._login_attempts.clear()
+    try:
+        main._login_attempts["active:old"] = [clock[0]]
+        stale_ts = clock[0] - main.LOGIN_WINDOW_SECONDS - 1
+        for i in range(main.LOGIN_ATTEMPTS_MAX_KEYS):
+            main._login_attempts[f"stale:{i}"] = [stale_ts]
+        assert len(main._login_attempts) == main.LOGIN_ATTEMPTS_MAX_KEYS + 1
+        assert main.rate_limit_login("active:new") is True
+        assert len(main._login_attempts) <= main.LOGIN_ATTEMPTS_MAX_KEYS
+        assert "active:old" in main._login_attempts
+        assert not any(k.startswith("stale:") for k in main._login_attempts)
+    finally:
+        main._login_attempts.clear()
+
+
 def test_create_invite_rejects_owner(db):
     rooms = RoomService(db)
     with pytest.raises(ValueError):

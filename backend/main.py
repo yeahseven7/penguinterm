@@ -282,8 +282,17 @@ def rate_limit_login(key: str) -> bool:
     attempts.append(now)
     _login_attempts[key] = attempts
     _login_attempts.move_to_end(key)
-    while len(_login_attempts) > LOGIN_ATTEMPTS_MAX_KEYS:
-        _login_attempts.popitem(last=False)
+    if len(_login_attempts) > LOGIN_ATTEMPTS_MAX_KEYS:
+        # Prefer dropping buckets whose attempts have all aged out. Only when
+        # that is not enough do we evict the least recently used bucket: an
+        # attacker flooding fresh keys can displace an active bucket, but only
+        # by sustaining more than LOGIN_ATTEMPTS_MAX_KEYS requests per window.
+        stale = [k for k, stamps in _login_attempts.items()
+                 if not any(now - t < LOGIN_WINDOW_SECONDS for t in stamps)]
+        for stale_key in stale:
+            _login_attempts.pop(stale_key, None)
+        while len(_login_attempts) > LOGIN_ATTEMPTS_MAX_KEYS:
+            _login_attempts.popitem(last=False)
     return True
 
 
