@@ -135,7 +135,6 @@ async def test_probe_uses_pinned_transport_and_tls_verify_setting(monkeypatch):
         return httpx.MockTransport(handler)
 
     monkeypatch.setattr(main, "PinnedHttpxTransport", fake_transport)
-    monkeypatch.setattr(main, "_saved_server_host_exists", lambda host: False)
     monkeypatch.setattr(main.socket, "getaddrinfo", lambda *a, **kw: [
         (2, 1, 6, "", ("93.184.216.34", 0)),
     ])
