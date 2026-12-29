@@ -32,7 +32,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import __version__
-from .authentication import AuthService, require_role, run_auth_operation
+from .authentication import AuthService, PasswordHashBusy, require_role, run_auth_operation
 from .compat import translate_line, ensure_compat_shims
 from .config import get_config, project_root, Config
 from .db import Database
@@ -153,6 +153,12 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="PenguinTerm", version=__version__, lifespan=lifespan,
               docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.exception_handler(PasswordHashBusy)
+async def password_hash_busy_handler(request: Request, exc: PasswordHashBusy):
+    return JSONResponse({"detail": str(exc)}, status_code=503, headers={"Retry-After": "1"})
+
 
 # Same-origin app; no cross-origin API access. (Relay/Tailscale users hit this
 # over their private link, still same-origin.)
@@ -463,6 +469,8 @@ async def register_with_invite(body: InviteRegisterBody):
     try:
         user = await run_auth_operation(auth.register_invited_user, body.invite_token,
                                         body.username.strip(), body.password)
+    except PasswordHashBusy:
+        raise
     except ValueError as exc:
         raise HTTPException(422, str(exc))
     except Exception as exc:
@@ -490,6 +498,8 @@ async def users_create(body: CreateUserBody, user: dict = Depends(require_role("
     try:
         created = await run_auth_operation(auth.create_user,
                                            body.username.strip(), body.password, body.role)
+    except PasswordHashBusy:
+        raise
     except ValueError as exc:
         raise HTTPException(422, str(exc))
     except Exception as exc:

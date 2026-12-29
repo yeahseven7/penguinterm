@@ -442,8 +442,9 @@ Remote shell access is powerful. PenguinTerm's posture, honestly stated:
    Blocked users cannot authenticate. Login attempts are rate-limited per
    client IP (30/minute) and per account (10/minute) in a bounded in-memory
    sliding window; the limiter is per process, so multiple workers each
-   enforce independent limits. Password hashing runs off the event loop with
-   capped concurrency.
+   enforce independent limits. Password hashing runs off the event loop behind
+   bounded admission (concurrency and queue caps), and setup/invite requests
+   are validated before any PBKDF2 work.
 2. **Restricted mode (default on for remote/non-owner sessions).**
    - Environment scrubbing (secrets like `*TOKEN*`/`*KEY*` are removed).
    - **PATH shims and command classification are defense-in-depth only.**

@@ -13,8 +13,8 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("PENGUINTERM_DATA_DIR", tempfile.mkdtemp(prefix="penguinterm-test-"))
 
-from backend import main, security
-from backend.authentication import AuthService, run_auth_operation
+from backend import authentication, main, security
+from backend.authentication import AuthService, PasswordHashBusy, run_auth_operation
 from backend.db import Database
 from backend.main import SlidingWindowLimiter, check_login_rate_limits, normalize_client_ip
 
@@ -254,3 +254,160 @@ def test_successful_login_and_password_change_flows():
                                    json={"username": username, "password": "changed-pass-2"})
         assert new_password.status_code == 200
         assert new_password.json()["token"]
+
+
+# ---------------------------------------------------------------------------
+# Setup / invite validation happens before PBKDF2
+# ---------------------------------------------------------------------------
+def test_invalid_setup_does_not_trigger_password_hashing(monkeypatch):
+    with TestClient(main.app) as client:
+        _ensure_owner(client)
+        calls = []
+
+        def boom(*_a, **_kw):
+            calls.append(1)
+            raise AssertionError("PBKDF2 must not run for an already-completed setup")
+
+        monkeypatch.setattr(security, "hash_password", boom)
+        monkeypatch.setattr(security, "verify_password", boom)
+        for i in range(5):
+            r = client.post("/api/auth/setup",
+                            json={"username": f"attacker{i}", "password": "long-enough-pw"})
+            assert r.status_code == 409
+            assert "already exists" in r.json()["detail"]
+        assert calls == []
+
+
+def test_setup_owner_checks_existing_owner_before_hashing(monkeypatch):
+    db = Database(tempfile.mkdtemp() + "/t.db")
+    try:
+        password_hash, salt = security.hash_password("password123")
+        db.setup_owner("owner", password_hash, salt)
+        calls = []
+        monkeypatch.setattr(security, "hash_password",
+                            lambda *_a, **_kw: calls.append(1) or ("x", "y"))
+        with pytest.raises(RuntimeError):
+            AuthService(db).setup_owner("other", "password123")
+        assert calls == []
+    finally:
+        db.close()
+
+
+def test_invalid_invite_never_triggers_password_hashing(monkeypatch):
+    with TestClient(main.app) as client:
+        _ensure_owner(client)
+        calls = []
+
+        def boom(*_a, **_kw):
+            calls.append(1)
+            raise AssertionError("PBKDF2 must not run for an invalid invite")
+
+        monkeypatch.setattr(security, "hash_password", boom)
+        monkeypatch.setattr(security, "verify_password", boom)
+        for i in range(3):
+            r = client.post("/api/auth/register-with-invite",
+                            json={"invite_token": f"bogus-token-{i}",
+                                  "username": f"inv{i}", "password": "password123"})
+            assert r.status_code == 403
+
+        main.db.create_invite("expired-invite-token", "viewer", None, 1,
+                              time.time() - 10, None)
+        expired = client.post("/api/auth/register-with-invite",
+                              json={"invite_token": "expired-invite-token",
+                                    "username": "expired-user", "password": "password123"})
+        assert expired.status_code == 403
+
+        main.db.create_invite("used-invite-token", "viewer", None, 1,
+                              time.time() + 3600, None)
+        main.db.consume_invite("used-invite-token")
+        used = client.post("/api/auth/register-with-invite",
+                           json={"invite_token": "used-invite-token",
+                                 "username": "used-user", "password": "password123"})
+        assert used.status_code == 403
+        assert calls == []
+
+
+def test_valid_invite_registers_and_hashes_once(monkeypatch):
+    with TestClient(main.app) as client:
+        owner_token = _ensure_owner(client)
+        invite = client.post("/api/invites",
+                             headers={"Authorization": f"Bearer {owner_token}"},
+                             json={"role": "viewer", "max_uses": 1, "expires_hours": 1})
+        assert invite.status_code == 200, invite.text
+        token = invite.json()["token"]
+
+        calls = []
+        real_hash = security.hash_password
+
+        def counting(password, *args, **kwargs):
+            calls.append(1)
+            return real_hash(password, *args, **kwargs)
+
+        monkeypatch.setattr(security, "hash_password", counting)
+        username = f"invited-{int(time.time() * 1000) % 100000000}"
+        r = client.post("/api/auth/register-with-invite",
+                        json={"invite_token": token, "username": username,
+                              "password": "password123"})
+        assert r.status_code == 200, r.text
+        assert len(calls) == 1
+        login = client.post("/api/auth/login",
+                            json={"username": username, "password": "password123"})
+        assert login.status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# Bounded admission for all password-hashing operations
+# ---------------------------------------------------------------------------
+@pytest.mark.anyio
+async def test_password_hash_admission_is_bounded(monkeypatch):
+    monkeypatch.setattr(authentication, "PASSWORD_HASH_CONCURRENCY", 1)
+    monkeypatch.setattr(authentication, "PASSWORD_HASH_MAX_WAITING", 1)
+    release = threading.Event()
+    started = threading.Event()
+
+    def blocker():
+        started.set()
+        release.wait(5)
+        return "done"
+
+    first = asyncio.create_task(run_auth_operation(blocker))
+    for _ in range(500):
+        if started.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert started.is_set()
+    second = asyncio.create_task(run_auth_operation(blocker))
+    for _ in range(500):
+        if authentication._password_hash_gate._admitted == 2:
+            break
+        await asyncio.sleep(0.01)
+    assert authentication._password_hash_gate._admitted == 2
+    with pytest.raises(PasswordHashBusy):
+        await run_auth_operation(blocker)
+    release.set()
+    assert await first == "done"
+    assert await second == "done"
+
+    handler = main.app.exception_handlers[PasswordHashBusy]
+    response = await handler(None, PasswordHashBusy("Password hashing is busy — try again shortly"))
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "1"
+
+
+def test_busy_password_gate_surfaces_503(monkeypatch):
+    async def busy(*_a, **_kw):
+        raise PasswordHashBusy("Password hashing is busy — try again shortly")
+
+    monkeypatch.setattr(main, "run_auth_operation", busy)
+    with TestClient(main.app) as client:
+        login = client.post("/api/auth/login",
+                            json={"username": "someone", "password": "password123"})
+        assert login.status_code == 503
+        assert login.headers["Retry-After"] == "1"
+        invite = client.post("/api/auth/register-with-invite",
+                             json={"invite_token": "whatever", "username": "someone2",
+                                   "password": "password123"})
+        assert invite.status_code == 503
+        setup = client.post("/api/auth/setup",
+                            json={"username": "newowner", "password": "password123"})
+        assert setup.status_code == 503
