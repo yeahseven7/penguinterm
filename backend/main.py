@@ -1054,6 +1054,33 @@ async def _ws_require_user(ws: WebSocket) -> dict[str, Any] | None:
     return user
 
 
+def _presence_add(username: str) -> None:
+    online = _events_online.get(username, 0) + 1
+    _events_online[username] = online
+    if online == 1:
+        events_bus.publish("user_online", {"username": username})
+
+
+def _presence_remove(username: str) -> None:
+    remaining = _events_online.get(username, 0) - 1
+    if remaining <= 0:
+        _events_online.pop(username, None)
+        events_bus.publish("user_offline", {"username": username})
+    else:
+        _events_online[username] = remaining
+
+
+async def _wait_for_disconnect(ws: WebSocket) -> None:
+    """Resolve once the peer disconnects; client messages are ignored."""
+    try:
+        while True:
+            message = await ws.receive()
+            if message["type"] == "websocket.disconnect":
+                return
+    except (WebSocketDisconnect, RuntimeError):
+        return
+
+
 @app.websocket("/ws/events")
 async def ws_events(ws: WebSocket):
     await ws.accept()
@@ -1063,33 +1090,36 @@ async def ws_events(ws: WebSocket):
     ACTIVE_WS.add(ws)
     ACTIVE_WS_USERS[ws] = int(user["id"])
     queue = await events_bus.subscribe()
-    online = _events_online.get(user["username"], 0) + 1
-    _events_online[user["username"]] = online
-    if online == 1:
-        events_bus.publish("user_online", {"username": user["username"]})
+    _presence_add(user["username"])
+    watcher = asyncio.create_task(_wait_for_disconnect(ws))
     try:
         await ws.send_text(json.dumps({"event": "hello", "payload":
                                        {"username": user["username"], "role": user["role"]},
                                        "ts": time.time()}))
-        while True:
-            message = await queue.get()
-            await ws.send_text(json.dumps(message))
+        while not watcher.done():
+            getter = asyncio.create_task(queue.get())
+            done, _ = await asyncio.wait({getter, watcher},
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if getter in done:
+                await ws.send_text(json.dumps(getter.result()))
+            else:
+                getter.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await getter
     except WebSocketDisconnect:
         pass
     except asyncio.CancelledError:
-        pass
+        raise
     except Exception:
         pass
     finally:
+        watcher.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await watcher
         ACTIVE_WS.discard(ws)
         ACTIVE_WS_USERS.pop(ws, None)
         await events_bus.unsubscribe(queue)
-        remaining = _events_online.get(user["username"], 0) - 1
-        if remaining <= 0:
-            _events_online.pop(user["username"], None)
-            events_bus.publish("user_offline", {"username": user["username"]})
-        else:
-            _events_online[user["username"]] = remaining
+        _presence_remove(user["username"])
 
 
 @app.websocket("/ws/term/{session_id}")
@@ -1198,6 +1228,8 @@ async def ws_term(ws: WebSocket, session_id: str):
     finally:
         out_task.cancel()
         ctrl_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.gather(out_task, ctrl_task, return_exceptions=True)
         ACTIVE_WS.discard(ws)
         ACTIVE_WS_USERS.pop(ws, None)
         sessions.detach(session, sub)

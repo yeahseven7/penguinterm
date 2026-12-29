@@ -19,6 +19,7 @@ import sys
 import time
 import uuid
 import threading
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -36,12 +37,81 @@ else:
     from .linux import LinuxPty as _PlatformTerminal
 
 
+class SubscriberQueue:
+    """Per-viewer output buffer bounded by item count and total bytes.
+
+    A slow viewer loses the oldest output instead of letting the queue grow
+    without bound. Process exit is tracked separately from the data so the
+    exit sentinel is delivered even when the buffer was full.
+    """
+
+    def __init__(self, max_items: int = 2000, max_bytes: int = 2_000_000) -> None:
+        self._items: deque[bytes] = deque()
+        self._bytes = 0
+        self._max_items = max_items
+        self._max_bytes = max_bytes
+        self._exited = False
+        self._waiter: asyncio.Future[bytes | None] | None = None
+
+    def qsize(self) -> int:
+        return len(self._items)
+
+    def empty(self) -> bool:
+        return not self._items
+
+    @property
+    def queued_bytes(self) -> int:
+        return self._bytes
+
+    def put_nowait(self, item: bytes | None) -> None:
+        if item is None:
+            self._exited = True
+            self._wake()
+            return
+        if len(item) > self._max_bytes:
+            item = item[-self._max_bytes:]
+        self._items.append(item)
+        self._bytes += len(item)
+        while self._items and (len(self._items) > self._max_items
+                               or self._bytes > self._max_bytes):
+            dropped = self._items.popleft()
+            self._bytes -= len(dropped)
+        self._wake()
+
+    async def get(self) -> bytes | None:
+        if self._items:
+            return self._pop()
+        if self._exited:
+            return None
+        waiter: asyncio.Future[bytes | None] = asyncio.get_running_loop().create_future()
+        self._waiter = waiter
+        try:
+            return await waiter
+        finally:
+            if self._waiter is waiter:
+                self._waiter = None
+
+    def _pop(self) -> bytes:
+        item = self._items.popleft()
+        self._bytes -= len(item)
+        return item
+
+    def _wake(self) -> None:
+        waiter = self._waiter
+        if waiter is None or waiter.done():
+            return
+        if self._items:
+            waiter.set_result(self._pop())
+        elif self._exited:
+            waiter.set_result(None)
+
+
 @dataclass
 class Subscriber:
     user_id: int
     username: str
     role: str
-    queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=2000))
+    queue: SubscriberQueue = field(default_factory=SubscriberQueue)
     ctrl_queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=200))
     _key: str | None = None
 
@@ -264,17 +334,7 @@ class SessionManager:
 
     def _deliver(self, session: Session, key: str, sub: Subscriber,
                  item: bytes | None) -> None:
-        try:
-            sub.queue.put_nowait(item)
-        except asyncio.QueueFull:
-            if item is None:
-                return
-            # Drop the oldest frame to make room; terminals prefer fresh state.
-            try:
-                sub.queue.get_nowait()
-                sub.queue.put_nowait(item)
-            except Exception:
-                pass
+        sub.queue.put_nowait(item)
 
     def _handle_exit(self, session: Session) -> None:
         if session.exited:
@@ -374,10 +434,7 @@ class SessionManager:
             pass
         self.sessions.pop(session.id, None)
         for sub in list(session.subscribers.values()):
-            try:
-                sub.queue.put_nowait(None)
-            except asyncio.QueueFull:
-                pass
+            sub.queue.put_nowait(None)
         if session.kind == "shared":
             events_bus.publish("session_closed", {"id": session.id, "kind": "shared"})
         return True
