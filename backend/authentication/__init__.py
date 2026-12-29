@@ -57,10 +57,27 @@ class _PasswordHashGate:
             raise PasswordHashBusy("Password hashing is busy — try again shortly")
         self._admitted += 1
         try:
-            async with semaphore:
-                return await asyncio.to_thread(func, *args, **kwargs)
-        finally:
+            await semaphore.acquire()
+        except BaseException:
             self._admitted -= 1
+            raise
+
+        worker = asyncio.create_task(asyncio.to_thread(func, *args, **kwargs))
+
+        def _release(done: asyncio.Task) -> None:
+            # Runs only when the worker future completes (PBKDF2 has actually
+            # finished in its thread), not when the requesting coroutine is
+            # cancelled. Consume any stored exception so nothing is left
+            # unretrieved if the caller already went away.
+            if not done.cancelled():
+                done.exception()
+            self._admitted -= 1
+            semaphore.release()
+
+        worker.add_done_callback(_release)
+        # Shield the worker: cancelling the request only cancels the waiter,
+        # while the admission slot stays occupied until the thread finishes.
+        return await asyncio.shield(worker)
 
 
 _password_hash_gate = _PasswordHashGate()

@@ -411,3 +411,40 @@ def test_busy_password_gate_surfaces_503(monkeypatch):
         setup = client.post("/api/auth/setup",
                             json={"username": "newowner", "password": "password123"})
         assert setup.status_code == 503
+
+
+@pytest.mark.anyio
+async def test_cancellation_does_not_release_hash_capacity(monkeypatch):
+    monkeypatch.setattr(authentication, "PASSWORD_HASH_CONCURRENCY", 1)
+    monkeypatch.setattr(authentication, "PASSWORD_HASH_MAX_WAITING", 0)
+    release = threading.Event()
+    started = threading.Event()
+
+    def blocker():
+        started.set()
+        release.wait(5)
+        return "done"
+
+    requesting = asyncio.create_task(run_auth_operation(blocker))
+    for _ in range(500):
+        if started.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert started.is_set()
+
+    requesting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await requesting
+
+    # The worker thread is still running, so its slot must stay occupied.
+    assert authentication._password_hash_gate._admitted == 1
+    with pytest.raises(PasswordHashBusy):
+        await run_auth_operation(blocker)
+
+    release.set()
+    for _ in range(500):
+        if authentication._password_hash_gate._admitted == 0:
+            break
+        await asyncio.sleep(0.01)
+    assert authentication._password_hash_gate._admitted == 0
+    assert await run_auth_operation(lambda: "ok") == "ok"
