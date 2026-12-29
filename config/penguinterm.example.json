@@ -20,6 +20,7 @@
   "allow_private_server_hosts": false,
 
   "trusted_proxies": [],
+  "websocket_allowed_origins": [],
 
   "public_ip_service": "https://api.ipify.org",
   "relay_url": "",

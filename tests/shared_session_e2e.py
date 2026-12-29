@@ -33,8 +33,10 @@ def check(label, condition):
 
 async def ws_collect(token: str, sid: str, out: list, ready: asyncio.Event,
                      send: asyncio.Queue | None):
-    uri = f"{WS_BASE}/ws/term/{sid}?token={token}"
-    async with websockets.connect(uri, max_size=8 * 1024 * 1024) as ws:
+    uri = f"{WS_BASE}/ws/term/{sid}"
+    async with websockets.connect(
+            uri, max_size=8 * 1024 * 1024,
+            additional_headers={"Cookie": f"pt_token={token}", "Origin": BASE}) as ws:
         ready.set()
         sender = None
 
