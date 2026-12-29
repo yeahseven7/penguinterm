@@ -433,8 +433,8 @@ class SessionManager:
         except Exception:
             pass
         self.sessions.pop(session.id, None)
-        for sub in list(session.subscribers.values()):
-            sub.queue.put_nowait(None)
+        for key, sub in list(session.subscribers.items()):
+            self._offer(session, key, sub, None)
         if session.kind == "shared":
             events_bus.publish("session_closed", {"id": session.id, "kind": "shared"})
         return True

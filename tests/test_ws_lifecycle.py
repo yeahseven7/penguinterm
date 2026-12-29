@@ -3,6 +3,7 @@ import asyncio
 import os
 import sys
 import tempfile
+import threading
 import time
 
 import pytest
@@ -103,6 +104,32 @@ def test_session_exit_sentinel_reaches_full_subscriber(monkeypatch):
     finally:
         manager.shutdown_all()
         db.close()
+
+
+def test_close_from_background_thread_delivers_exit_sentinel():
+    manager, db = _make_session_manager()
+    owner = {"id": 1, "username": "owner", "role": "owner", "status": "active"}
+    loop = asyncio.new_event_loop()
+    try:
+        events_bus.bind_loop(loop)
+        session = manager.create(shell_id=None, title=None, kind="shared", user=owner)
+        sub, _ = manager.attach(session, owner)
+
+        async def scenario():
+            getter = asyncio.create_task(sub.queue.get())
+            await asyncio.sleep(0)
+            closer = threading.Thread(target=manager.close, args=(session,))
+            closer.start()
+            closer.join(timeout=5)
+            assert not closer.is_alive()
+            return await asyncio.wait_for(getter, timeout=5)
+
+        assert loop.run_until_complete(scenario()) is None
+    finally:
+        events_bus.bind_loop(None)
+        manager.shutdown_all()
+        db.close()
+        loop.close()
 
 
 def _wait_for(predicate, timeout=2.0):
