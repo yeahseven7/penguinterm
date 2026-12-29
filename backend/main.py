@@ -380,11 +380,13 @@ def resolve_client_ip(request_or_ws, trusted_proxies=()) -> str:
     """Resolve the effective client IP for an HTTP request or WebSocket.
 
     The direct peer is always normalized first. X-Forwarded-For is consulted
-    only when that peer is inside the configured trusted_proxies networks. The
-    chain is walked right to left, skipping trusted proxy hops; the first
-    untrusted address is the effective client. Malformed or empty header hops
-    safely fall back to the direct peer. X-Real-IP and similar headers are
-    deliberately ignored.
+    only when that peer is inside the configured trusted_proxies networks.
+    The chain is parsed right to left: trusted proxy hops are skipped and the
+    first valid, untrusted address found is returned immediately, ignoring
+    anything further left. A malformed or empty token seen before an untrusted
+    address falls back to the direct peer. If every hop is a trusted proxy (or
+    there is no header) the direct peer is returned rather than a proxy
+    address. X-Real-IP and similar headers are deliberately ignored.
     """
     peer = getattr(request_or_ws, "client", None)
     direct = normalize_client_ip(getattr(peer, "host", None))
@@ -396,8 +398,7 @@ def resolve_client_ip(request_or_ws, trusted_proxies=()) -> str:
     if not raw:
         return direct
 
-    hops: list[str] = []
-    for part in raw.split(","):
+    for part in reversed(raw.split(",")):
         token = part.strip()
         if not token:
             return direct
@@ -405,13 +406,11 @@ def resolve_client_ip(request_or_ws, trusted_proxies=()) -> str:
             ipaddress.ip_address(token)
         except ValueError:
             return direct
-        hops.append(normalize_client_ip(token))
-
-    chain = hops + [direct]
-    index = len(chain) - 1
-    while index > 0 and _is_trusted_proxy(chain[index], networks):
-        index -= 1
-    return chain[index]
+        hop = normalize_client_ip(token)
+        if _is_trusted_proxy(hop, networks):
+            continue
+        return hop
+    return direct
 
 
 def client_ip(request_or_ws) -> str:

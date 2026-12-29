@@ -65,6 +65,29 @@ def test_chain_walks_right_to_left_and_stops_at_untrusted_hop():
     assert resolve_client_ip(spoofed, ["10.0.0.0/8"]) == "198.51.100.8"
 
 
+def test_malformed_left_prefix_is_ignored_after_client_found():
+    request = FakeRequest("127.0.0.2", xff="garbage-token, 198.51.100.20, 10.0.0.4")
+    assert resolve_client_ip(request, ["127.0.0.0/8", "10.0.0.0/8"]) == "198.51.100.20"
+
+
+def test_attacker_prepended_spoofed_ip_is_ignored():
+    request = FakeRequest("10.0.0.5", xff="203.0.113.99, 198.51.100.8, 10.0.0.4")
+    assert resolve_client_ip(request, ["10.0.0.0/8"]) == "198.51.100.8"
+
+
+def test_malformed_token_before_untrusted_falls_back_to_direct_peer():
+    request = FakeRequest("10.0.0.5", xff="198.51.100.8, bogus, 10.0.0.4")
+    assert resolve_client_ip(request, ["10.0.0.0/8"]) == "10.0.0.5"
+
+
+def test_all_trusted_chain_falls_back_to_direct_peer():
+    request = FakeRequest("10.0.0.5", xff="10.0.0.4, 10.0.0.3")
+    assert resolve_client_ip(request, ["10.0.0.0/8"]) == "10.0.0.5"
+
+    v6 = FakeRequest("fd00::5", xff="fd00::4, fd00::3")
+    assert resolve_client_ip(v6, ["fd00::/8"]) == "fd00::5"
+
+
 def test_ipv4_and_ipv6_and_ipv4_mapped_normalization():
     v6 = FakeRequest("fd00::5", xff="2001:0DB8:0:0::1")
     assert resolve_client_ip(v6, ["fd00::/8"]) == "2001:db8::1"
@@ -81,7 +104,7 @@ def test_ipv4_and_ipv6_and_ipv4_mapped_normalization():
 
 def test_malformed_forwarded_headers_fall_back_to_direct_peer():
     for xff in ("not-an-ip", "198.51.100.4, bogus", "198.51.100.4, ",
-                ", 198.51.100.4", "198.51.100.4:8080", "[]", "127.0.0.1; 198.51.100.4"):
+                "198.51.100.4:8080", "[]", "127.0.0.1; 198.51.100.4"):
         request = FakeRequest("127.0.0.1", xff=xff)
         assert resolve_client_ip(request, ["127.0.0.1"]) == "127.0.0.1", xff
 
