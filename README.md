@@ -344,6 +344,25 @@ Firewall notes: ufw → `sudo ufw allow 8443/tcp` · firewalld →
 · Windows → the installer offers the rule; manual command:
 `netsh advfirewall firewall add rule name="PenguinTerm (TCP 8443)" dir=in action=allow protocol=TCP localport=8443`
 
+#### Behind a reverse proxy (Caddy, nginx, …)
+
+PenguinTerm identifies clients by the direct connection IP unless you list your
+proxy in `trusted_proxies` in the server's `config.json` (data directory).
+Entries are IP addresses or CIDR ranges, IPv4 or IPv6:
+
+```json
+{ "trusted_proxies": ["127.0.0.1", "::1"] }
+```
+
+When the direct peer is a trusted proxy, `X-Forwarded-For` is read right to
+left: trusted proxy hops are skipped and the first untrusted address becomes the
+client IP (used for login rate limiting and logs). If the direct peer is not
+trusted, all forwarding headers are ignored; malformed chains fall back to the
+direct peer, and `X-Real-IP` is never used. Configure the proxy to overwrite
+or safely append `X-Forwarded-For` rather than passing through client-supplied
+values. Invalid `trusted_proxies` entries abort configuration loading with an
+error instead of being ignored.
+
 ### 2. Private networking (CGNAT-friendly, no forwarding)
 
 Install **Tailscale** (recommended) or **ZeroTier** on both machines. No port

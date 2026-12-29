@@ -7,6 +7,7 @@ update it at runtime (a restart is required for bind/TLS changes).
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import sys
@@ -59,6 +60,8 @@ DEFAULTS: dict[str, Any] = {
     "compat_layer": False,            # optional Linux<->Windows command aliases
     "probe_tls_verify": False,        # verify TLS certs when probing servers (self-signed inflates fail)
     "allow_private_server_hosts": False,  # opt in to LAN/Tailscale/ULA saved servers (loopback stays blocked)
+    # reverse proxy / client identity (empty = never trust forwarded headers)
+    "trusted_proxies": [],            # list of proxy IPs/CIDRs allowed to set X-Forwarded-For
     # networking helpers
     "public_ip_service": "https://api.ipify.org",
     "relay_url": "",                  # optional self-hosted relay, e.g. wss://relay.example.com/ws
@@ -68,6 +71,32 @@ DEFAULTS: dict[str, Any] = {
     "session_idle_minutes": 0,        # 0 = never reap idle sessions
     "log_level": "INFO",
 }
+
+
+def parse_trusted_proxies(value: Any) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    """Validate the trusted_proxies setting into IP networks.
+
+    Accepts a list of IP addresses or CIDR ranges (IPv4 or IPv6). Anything else
+    raises ValueError so malformed configuration fails loudly instead of
+    silently leaving the proxy list empty or broad.
+    """
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise ValueError("trusted_proxies must be a list of IP addresses or CIDR ranges")
+    networks = []
+    for entry in value:
+        if not isinstance(entry, str) or not entry.strip():
+            raise ValueError(f"Invalid trusted_proxies entry: {entry!r}")
+        try:
+            network = ipaddress.ip_network(entry.strip(), strict=False)
+        except ValueError as exc:
+            raise ValueError(f"Invalid trusted_proxies entry: {entry!r}") from exc
+        if isinstance(network, ipaddress.IPv6Network) and network.prefixlen >= 96:
+            mapped = network.network_address.ipv4_mapped
+            if mapped is not None:
+                network = ipaddress.ip_network(f"{mapped}/{network.prefixlen - 96}",
+                                               strict=False)
+        networks.append(network)
+    return tuple(networks)
 
 
 class Config:
@@ -84,6 +113,10 @@ class Config:
                     self.path.replace(self.path.with_suffix(".corrupt.json"))
                 except OSError:
                     pass
+        try:
+            parse_trusted_proxies(self._values.get("trusted_proxies", []))
+        except ValueError as exc:
+            raise ValueError(f"Invalid configuration in {self.path}: {exc}") from exc
         # Ensure a stable install token exists (used for relay rendezvous).
         token_path = self.path.parent / "install.token"
         if not token_path.exists():
