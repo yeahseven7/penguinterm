@@ -103,11 +103,16 @@ def resolve_download_path(cfg: Config, db: Database, requested: str) -> Path | N
     return resolved
 
 
-class _PinnedHttpxTransport:
+class PinnedHttpxTransport:
     """httpx transport that pins DNS to a validated IP and retains URL host for Host/SNI."""
-    def __new__(cls, hostname: str, address: str, port: int):
+    def __new__(cls, hostname: str, address: str, port: int, verify: bool = False):
         import httpx
         import httpcore
+
+        try:
+            from httpcore._backends.auto import AutoBackend
+        except ImportError:  # pragma: no cover - older/newer httpcore layouts
+            from httpcore import AnyIOBackend as AutoBackend
 
         class PinnedBackend(httpcore.AsyncNetworkBackend):
             async def connect_tcp(self, host, port, timeout=None, local_address=None,
@@ -122,18 +127,18 @@ class _PinnedHttpxTransport:
                 await self.backend.sleep(seconds)
 
             def __init__(self):
-                self.backend = httpcore.AutoBackend()
+                self.backend = AutoBackend()
 
         class PinnedTransport(httpx.AsyncHTTPTransport):
             def __init__(self):
-                super().__init__(verify=False, trust_env=False)
+                super().__init__(verify=verify, trust_env=False)
                 self._pool = httpcore.AsyncConnectionPool(
                     ssl_context=self._pool._ssl_context,
                     max_connections=10, max_keepalive_connections=0,
                     network_backend=PinnedBackend())
 
             async def handle_async_request(self, request):
-                request.extensions["sni_hostname"] = hostname.encode("idna")
+                request.extensions["sni_hostname"] = hostname.encode("idna").decode("ascii")
                 return await super().handle_async_request(request)
 
         return PinnedTransport()
@@ -254,7 +259,7 @@ class TransferService:
 
         digest = self.sha256_file(source)
 
-        transport = _PinnedHttpxTransport(host, pinned_ip, port)
+        transport = PinnedHttpxTransport(host, pinned_ip, port, verify=verify)
         async with httpx.AsyncClient(base_url=base, verify=verify, timeout=30,
                                      follow_redirects=False, trust_env=False,
                                      transport=transport) as client:
