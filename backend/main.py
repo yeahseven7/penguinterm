@@ -10,13 +10,15 @@ import argparse
 import asyncio
 import contextlib
 import ipaddress
-from collections import OrderedDict
+import math
 import json
 import os
 import platform
 import socket
 import sys
+import threading
 import time
+from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +32,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import __version__
-from .authentication import AuthService, require_role
+from .authentication import AuthService, PasswordHashBusy, require_role, run_auth_operation
 from .compat import translate_line, ensure_compat_shims
 from .config import get_config, project_root, Config
 from .db import Database
@@ -54,10 +56,77 @@ sessions: SessionManager
 START_TIME = time.time()
 ACTIVE_WS: set[WebSocket] = set()
 ACTIVE_WS_USERS: dict[WebSocket, int] = {}
-_login_attempts: OrderedDict[str, list[float]] = OrderedDict()
 LOGIN_WINDOW_SECONDS = 60
-LOGIN_MAX_ATTEMPTS = 10
+LOGIN_ACCOUNT_MAX_ATTEMPTS = 10
+LOGIN_IP_MAX_ATTEMPTS = 30
 LOGIN_ATTEMPTS_MAX_KEYS = 4096
+
+
+class SlidingWindowLimiter:
+    """Bounded in-memory sliding-window limiter.
+
+    Attempt timestamps are stored per key. Buckets are kept in last-activity
+    order so stale ones are dropped from the front (amortised O(1)), and a
+    hard key cap bounds memory under churn. State is per process: multiple
+    workers do not share limits.
+    """
+
+    def __init__(self, limit: int, window_seconds: float, max_keys: int) -> None:
+        self.limit = limit
+        self.window = window_seconds
+        self.max_keys = max_keys
+        self._buckets: OrderedDict[str, deque[float]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def __len__(self) -> int:
+        return len(self._buckets)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+
+    def _prune(self, bucket: deque[float], now: float) -> None:
+        cutoff = now - self.window
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+
+    def _evict(self, now: float) -> None:
+        cutoff = now - self.window
+        while self._buckets:
+            key, bucket = next(iter(self._buckets.items()))
+            if bucket and bucket[-1] > cutoff:
+                break
+            self._buckets.pop(key, None)
+        while len(self._buckets) >= self.max_keys:
+            self._buckets.popitem(last=False)
+
+    def allow(self, key: str, now: float | None = None) -> tuple[bool, int]:
+        """Check and record one attempt atomically under the limiter's lock.
+
+        Returns (allowed, retry_after_seconds). Rejected attempts are not
+        recorded, so a blocked client cannot extend its own lockout.
+        """
+        now = time.time() if now is None else now
+        with self._lock:
+            bucket = self._buckets.get(key)
+            if bucket is None:
+                self._evict(now)
+                bucket = deque()
+                self._buckets[key] = bucket
+            else:
+                self._prune(bucket, now)
+                self._buckets.move_to_end(key)
+            if len(bucket) >= self.limit:
+                return False, max(1, math.ceil(bucket[0] + self.window - now))
+            bucket.append(now)
+            return True, 0
+
+
+_ip_login_limiter = SlidingWindowLimiter(LOGIN_IP_MAX_ATTEMPTS, LOGIN_WINDOW_SECONDS,
+                                         LOGIN_ATTEMPTS_MAX_KEYS)
+_account_login_limiter = SlidingWindowLimiter(LOGIN_ACCOUNT_MAX_ATTEMPTS, LOGIN_WINDOW_SECONDS,
+                                              LOGIN_ATTEMPTS_MAX_KEYS)
+_login_gate_lock = threading.Lock()
 
 
 @contextlib.asynccontextmanager
@@ -84,6 +153,12 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="PenguinTerm", version=__version__, lifespan=lifespan,
               docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.exception_handler(PasswordHashBusy)
+async def password_hash_busy_handler(request: Request, exc: PasswordHashBusy):
+    return JSONResponse({"detail": str(exc)}, status_code=503, headers={"Retry-After": "1"})
+
 
 # Same-origin app; no cross-origin API access. (Relay/Tailscale users hit this
 # over their private link, still same-origin.)
@@ -266,34 +341,42 @@ def client_ip(request_or_ws) -> str:
     return client.host if client else "unknown"
 
 
-def login_limiter_key(ip: str, username: str) -> str:
-    return f"{ip}:{username.strip().lower()}"
+def normalize_client_ip(value: str) -> str:
+    """Canonicalize an IP for limiter keys (unwraps IPv4-mapped IPv6)."""
+    raw = (value or "").strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    raw = raw.split("%", 1)[0]
+    try:
+        address = ipaddress.ip_address(raw)
+    except ValueError:
+        return raw.lower() or "unknown"
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return str(address)
 
 
-def rate_limit_login(key: str) -> bool:
-    now = time.time()
-    attempts = [t for t in _login_attempts.get(key, []) if now - t < LOGIN_WINDOW_SECONDS]
-    if not attempts:
-        _login_attempts.pop(key, None)
-    if len(attempts) >= LOGIN_MAX_ATTEMPTS:
-        _login_attempts[key] = attempts
-        _login_attempts.move_to_end(key)
-        return False
-    attempts.append(now)
-    _login_attempts[key] = attempts
-    _login_attempts.move_to_end(key)
-    if len(_login_attempts) > LOGIN_ATTEMPTS_MAX_KEYS:
-        # Prefer dropping buckets whose attempts have all aged out. Only when
-        # that is not enough do we evict the least recently used bucket: an
-        # attacker flooding fresh keys can displace an active bucket, but only
-        # by sustaining more than LOGIN_ATTEMPTS_MAX_KEYS requests per window.
-        stale = [k for k, stamps in _login_attempts.items()
-                 if not any(now - t < LOGIN_WINDOW_SECONDS for t in stamps)]
-        for stale_key in stale:
-            _login_attempts.pop(stale_key, None)
-        while len(_login_attempts) > LOGIN_ATTEMPTS_MAX_KEYS:
-            _login_attempts.popitem(last=False)
-    return True
+def check_login_rate_limits(ip: str, username: str,
+                            now: float | None = None) -> tuple[bool, int]:
+    """Atomically apply per-IP then per-account login limits.
+
+    Returns (allowed, retry_after_seconds). Per-IP is checked first so
+    username spraying cannot reach account lookup or PBKDF2 once one address
+    exhausts its budget. Per-account buckets are keyed on the submitted name
+    (normalised like the users table), so unknown usernames are limited exactly
+    like existing ones and responses do not reveal account existence.
+    """
+    now = time.time() if now is None else now
+    ip_key = normalize_client_ip(ip)
+    account_key = username.strip().lower()
+    with _login_gate_lock:
+        ip_ok, ip_retry = _ip_login_limiter.allow(ip_key, now)
+        if not ip_ok:
+            return False, ip_retry
+        account_ok, account_retry = _account_login_limiter.allow(account_key, now)
+        if not account_ok:
+            return False, account_retry
+        return True, 0
 
 
 def public_user(user: dict[str, Any]) -> dict[str, Any]:
@@ -318,12 +401,14 @@ async def auth_status():
 @app.post("/api/auth/setup")
 async def auth_setup(body: SetupBody):
     try:
-        user = auth.setup_owner(body.username.strip(), body.password)
+        user = await run_auth_operation(auth.setup_owner,
+                                        body.username.strip(), body.password)
     except RuntimeError as exc:
         raise HTTPException(409, str(exc))
     except ValueError as exc:
         raise HTTPException(422, str(exc))
-    token, _ = auth.login(body.username.strip(), body.password) or (None, None)
+    token, _ = await run_auth_operation(auth.login,
+                                        body.username.strip(), body.password) or (None, None)
     response = JSONResponse({"token": token, "user": public_user(user)})
     response.set_cookie("pt_token", token, httponly=True, samesite="lax",
                         secure=bool(cfg.get("tls")), max_age=60 * 60 * 24 * 14)
@@ -333,10 +418,12 @@ async def auth_setup(body: SetupBody):
 @app.post("/api/auth/login")
 async def auth_login(body: LoginBody, request: Request,
                      authorization: str | None = Header(default=None)):
-    key = login_limiter_key(client_ip(request), body.username)
-    if not rate_limit_login(key):
-        raise HTTPException(429, "Too many login attempts — wait a minute")
-    result = auth.login(body.username.strip(), body.password)
+    username = body.username.strip()
+    allowed, retry_after = check_login_rate_limits(client_ip(request), username)
+    if not allowed:
+        raise HTTPException(429, "Too many login attempts — wait a minute",
+                            headers={"Retry-After": str(retry_after)})
+    result = await run_auth_operation(auth.login, username, body.password)
     if not result:
         db.log("WARN", f"failed login for '{body.username}' from {client_ip(request)}", "auth")
         raise HTTPException(401, "Invalid username or password")
@@ -367,7 +454,7 @@ async def auth_me(user: dict = Depends(require_role())):
 async def auth_change_password(body: ChangePasswordBody, request: Request,
                                user: dict = Depends(require_role())):
     try:
-        token = auth.change_password(user["id"], body.new_password)
+        token = await run_auth_operation(auth.change_password, user["id"], body.new_password)
     except ValueError as exc:
         raise HTTPException(422, str(exc))
     close_user_websockets(int(user["id"]))
@@ -380,14 +467,18 @@ async def auth_change_password(body: ChangePasswordBody, request: Request,
 @app.post("/api/auth/register-with-invite")
 async def register_with_invite(body: InviteRegisterBody):
     try:
-        user = auth.register_invited_user(body.invite_token, body.username.strip(), body.password)
+        user = await run_auth_operation(auth.register_invited_user, body.invite_token,
+                                        body.username.strip(), body.password)
+    except PasswordHashBusy:
+        raise
     except ValueError as exc:
         raise HTTPException(422, str(exc))
     except Exception as exc:
         raise HTTPException(409, f"Could not create account: {exc}")
     if not user:
         raise HTTPException(403, "Invitation is invalid, expired or exhausted")
-    token, _ = auth.login(body.username.strip(), body.password) or (None, None)
+    token, _ = await run_auth_operation(auth.login,
+                                        body.username.strip(), body.password) or (None, None)
     response = JSONResponse({"token": token, "user": public_user(user)})
     response.set_cookie("pt_token", token, httponly=True, samesite="lax",
                         secure=bool(cfg.get("tls")), max_age=60 * 60 * 24 * 14)
@@ -405,7 +496,10 @@ async def users_list(user: dict = Depends(require_role("owner"))):
 @app.post("/api/users")
 async def users_create(body: CreateUserBody, user: dict = Depends(require_role("owner"))):
     try:
-        created = auth.create_user(body.username.strip(), body.password, body.role)
+        created = await run_auth_operation(auth.create_user,
+                                           body.username.strip(), body.password, body.role)
+    except PasswordHashBusy:
+        raise
     except ValueError as exc:
         raise HTTPException(422, str(exc))
     except Exception as exc:

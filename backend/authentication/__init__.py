@@ -13,6 +13,8 @@ and invites, so approval is inherent.
 """
 from __future__ import annotations
 
+import asyncio
+import os
 import time
 from typing import Any
 
@@ -20,6 +22,78 @@ from fastapi import Header, HTTPException, Request
 
 from .. import security
 from ..db import Database
+
+# Bounded admission for expensive PBKDF2 work: at most
+# PASSWORD_HASH_CONCURRENCY jobs run in worker threads and at most
+# PASSWORD_HASH_MAX_WAITING more may wait for a slot. Beyond that callers get
+# PasswordHashBusy instead of queueing unbounded hashing work.
+PASSWORD_HASH_CONCURRENCY = max(2, os.cpu_count() or 1)
+PASSWORD_HASH_MAX_WAITING = 16
+
+
+class PasswordHashBusy(Exception):
+    """Raised when the password-hashing gate has no admission capacity."""
+
+
+class _PasswordHashGate:
+    def __init__(self) -> None:
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._semaphore: asyncio.Semaphore | None = None
+        self._admitted = 0
+
+    def _for_loop(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._loop is not loop or self._semaphore is None:
+            # asyncio primitives are loop-bound; tests create fresh loops.
+            self._loop = loop
+            self._semaphore = asyncio.Semaphore(PASSWORD_HASH_CONCURRENCY)
+            self._admitted = 0
+        return self._semaphore
+
+    async def run(self, func, *args, **kwargs):
+        semaphore = self._for_loop()
+        max_admitted = PASSWORD_HASH_CONCURRENCY + PASSWORD_HASH_MAX_WAITING
+        if self._admitted >= max_admitted:
+            raise PasswordHashBusy("Password hashing is busy — try again shortly")
+        self._admitted += 1
+        try:
+            await semaphore.acquire()
+        except BaseException:
+            self._admitted -= 1
+            raise
+
+        worker = asyncio.create_task(asyncio.to_thread(func, *args, **kwargs))
+
+        def _release(done: asyncio.Task) -> None:
+            # Runs only when the worker future completes (PBKDF2 has actually
+            # finished in its thread), not when the requesting coroutine is
+            # cancelled. Consume any stored exception so nothing is left
+            # unretrieved if the caller already went away.
+            if not done.cancelled():
+                done.exception()
+            self._admitted -= 1
+            semaphore.release()
+
+        worker.add_done_callback(_release)
+        # Shield the worker: cancelling the request only cancels the waiter,
+        # while the admission slot stays occupied until the thread finishes.
+        return await asyncio.shield(worker)
+
+
+_password_hash_gate = _PasswordHashGate()
+
+
+async def run_auth_operation(func, *args, **kwargs):
+    """Run a synchronous auth operation (PBKDF2 hash/verify) off the event loop.
+
+    The call runs in the default thread pool behind bounded admission:
+    at most PASSWORD_HASH_CONCURRENCY jobs execute concurrently and at most
+    PASSWORD_HASH_MAX_WAITING more may wait. Excess callers raise
+    PasswordHashBusy (mapped to HTTP 503) rather than queueing unlimited
+    expensive work. Callers validate inputs/invites and apply the login rate
+    limiter before reaching this point.
+    """
+    return await _password_hash_gate.run(func, *args, **kwargs)
 
 
 class AuthService:
@@ -33,6 +107,10 @@ class AuthService:
     def setup_owner(self, username: str, password: str) -> dict[str, Any]:
         if len(username) < 2 or len(password) < 8:
             raise ValueError("Username must be ≥2 chars and password ≥8 chars")
+        # Reject before PBKDF2 when setup is already complete; the DB insert
+        # still re-checks atomically for racing first-run requests.
+        if self.owner_exists():
+            raise RuntimeError("Owner account already exists")
         password_hash, salt = security.hash_password(password)
         uid = self.db.setup_owner(username, password_hash, salt)
         if uid is None:
@@ -64,9 +142,21 @@ class AuthService:
     def logout(self, token: str) -> None:
         self.db.revoke_token(security.hash_token(token))
 
+    def invite_available(self, token: str) -> bool:
+        invite = self.db.get_invite(token)
+        if not invite:
+            return False
+        if invite["expires_at"] is not None and invite["expires_at"] < time.time():
+            return False
+        return invite["uses"] < invite["max_uses"]
+
     def register_invited_user(self, token: str, username: str, password: str) -> dict[str, Any] | None:
         if len(username) < 2 or len(password) < 8:
             raise ValueError("Username must be ≥2 chars and password ≥8 chars")
+        # Invalid/expired/exhausted invites must not trigger PBKDF2 work; the
+        # DB transaction below still consumes the invite atomically.
+        if not self.invite_available(token):
+            return None
         password_hash, salt = security.hash_password(password)
         result = self.db.register_invited_user(token, time.time(), username, password_hash, salt)
         if result is None:
