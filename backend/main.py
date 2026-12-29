@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import io
 import ipaddress
 import math
 import json
@@ -147,7 +148,7 @@ async def lifespan(app: FastAPI):
     db.log("INFO", f"PenguinTerm {__version__} starting (platform={sys.platform})", "server")
     yield
     db.log("INFO", "PenguinTerm shutting down", "server")
-    sessions.shutdown_all()
+    await asyncio.to_thread(sessions.shutdown_all)
     db.close()
 
 
@@ -984,6 +985,35 @@ async def transfers_delete(transfer_id: int, user: dict = Depends(require_role("
     return {"ok": True}
 
 
+def _detach_upload_stream(upload: UploadFile):
+    """Give the worker an independent handle detached from request cleanup.
+
+    Starlette closes UploadFile.file when the request finishes or is
+    cancelled; a worker thread still reading the original object would race
+    with that close. os.dup yields a separate descriptor that stays valid
+    until the worker closes its own handle.
+    """
+    try:
+        return os.fdopen(os.dup(upload.file.fileno()), "rb")
+    except (AttributeError, OSError):
+        return io.BytesIO(upload.file.read())
+
+
+async def _save_upload(upload: UploadFile, filename: str, **kwargs):
+    stream = _detach_upload_stream(upload)
+
+    def run_save():
+        try:
+            return transfers.save_stream(stream, filename, **kwargs)
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    return await asyncio.to_thread(run_save)
+
+
 @app.post("/api/transfer/upload")
 async def transfer_upload(request: Request, file: UploadFile = File(...),
                           user: dict = Depends(require_role())):
@@ -991,10 +1021,8 @@ async def transfer_upload(request: Request, file: UploadFile = File(...),
         raise HTTPException(403, "File transfer requires the editor role or above")
     expected = request.headers.get("X-Sha256")
     try:
-        result = await asyncio.to_thread(transfers.save_stream, file.file,
-                                         file.filename or "file",
-                                         peer="local-upload",
-                                         expected_sha256=expected)
+        result = await _save_upload(file, file.filename or "file",
+                                    peer="local-upload", expected_sha256=expected)
     except ValueError as exc:
         raise HTTPException(422, str(exc))
     return result
@@ -1009,9 +1037,8 @@ async def transfer_receive(request: Request, file: UploadFile = File(...),
     peer = f"{user['username']}@{client_ip(request)}"
     expected = request.headers.get("X-Sha256")
     try:
-        result = await asyncio.to_thread(transfers.save_stream, file.file,
-                                         file.filename or "file",
-                                         peer=peer, expected_sha256=expected)
+        result = await _save_upload(file, file.filename or "file",
+                                    peer=peer, expected_sha256=expected)
     except ValueError as exc:
         raise HTTPException(422, str(exc))
     db.log("INFO", f"received {result['filename']} from peer {peer}", "transfer")

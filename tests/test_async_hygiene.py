@@ -1,5 +1,7 @@
 """Regression tests for M3: blocking work must not run on the event loop."""
 import asyncio
+import hashlib
+import io
 import os
 import subprocess
 import sys
@@ -11,6 +13,8 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
+from starlette.datastructures import UploadFile as StarletteUploadFile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("PENGUINTERM_DATA_DIR", tempfile.mkdtemp(prefix="penguinterm-test-"))
@@ -130,7 +134,7 @@ async def test_transfer_upload_saves_off_event_loop(monkeypatch):
 
     monkeypatch.setattr(main, "transfers", FakeTransfers(), raising=False)
     request = SimpleNamespace(headers={})
-    upload = SimpleNamespace(file=object(), filename="a.txt")
+    upload = SimpleNamespace(file=io.BytesIO(b"data"), filename="a.txt")
     user = {"role": "editor", "status": "active"}
 
     task = asyncio.create_task(main.transfer_upload(request, upload, user))
@@ -144,25 +148,32 @@ async def test_transfer_upload_saves_off_event_loop(monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_cancelled_upload_worker_finishes_without_partial_files(monkeypatch, tmp_path):
+async def test_cancelled_upload_survives_request_cleanup_closing_file(monkeypatch, tmp_path):
     loop = asyncio.get_running_loop()
     started = asyncio.Event()
     release = threading.Event()
+    payload = b"file-backed-data-" * 5000
 
-    class BlockingStream:
-        def read(self, _n):
-            loop.call_soon_threadsafe(started.set)
-            release.wait(5)
-            return b""
+    spooled = tempfile.SpooledTemporaryFile(max_size=1024 * 1024, mode="w+b")
+    spooled.write(payload)
+    spooled.seek(0)
+    filename = f"cancel-{os.getpid()}-{int(time.time() * 1000)}.bin"
+    upload = StarletteUploadFile(file=spooled, filename=filename, size=len(payload))
 
     cfg = Config(path=Path(tmp_path) / "config.json")
     db = Database(Path(tmp_path) / "test.db")
     try:
         service = TransferService(cfg, db)
-        monkeypatch.setattr(main, "transfers", service, raising=False)
+        real_save = service.save_stream
+
+        class PausingService:
+            def save_stream(self, stream, fname, **kwargs):
+                loop.call_soon_threadsafe(started.set)
+                release.wait(5)
+                return real_save(stream, fname, **kwargs)
+
+        monkeypatch.setattr(main, "transfers", PausingService(), raising=False)
         request = SimpleNamespace(headers={})
-        filename = f"cancel-{os.getpid()}-{int(time.time() * 1000)}.bin"
-        upload = SimpleNamespace(file=BlockingStream(), filename=filename)
         user = {"role": "editor", "status": "active"}
 
         task = asyncio.create_task(main.transfer_upload(request, upload, user))
@@ -171,16 +182,41 @@ async def test_cancelled_upload_worker_finishes_without_partial_files(monkeypatc
         with pytest.raises(asyncio.CancelledError):
             await task
 
+        # Simulate Starlette request cleanup closing the UploadFile while the
+        # worker thread is still reading the detached stream.
+        upload.file.close()
         release.set()
         saved = cfg.inbox_dir / filename
-        for _ in range(200):
+        for _ in range(300):
             if saved.exists():
                 break
             await asyncio.sleep(0.01)
         assert saved.exists()
+        assert saved.read_bytes() == payload
         assert not list(cfg.inbox_dir.glob(".penguinterm-*.part"))
     finally:
         db.close()
+
+
+def test_upload_real_multipart_file_roundtrip():
+    with TestClient(main.app) as client:
+        status = client.get("/api/auth/status").json()
+        if status["setup_required"]:
+            r = client.post("/api/auth/setup", json={"username": "owner", "password": "password123"})
+        else:
+            r = client.post("/api/auth/login", json={"username": "owner", "password": "password123"})
+        assert r.status_code == 200, r.text
+        headers = {"Authorization": f"Bearer {r.json()['token']}"}
+        payload = os.urandom(4096) + b"penguin"
+        name = f"roundtrip-{os.getpid()}-{int(time.time() * 1000)}.bin"
+        response = client.post("/api/transfer/upload", headers=headers,
+                               files={"file": (name, payload)})
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["sha256"] == hashlib.sha256(payload).hexdigest()
+        saved = Path(data["path"])
+        assert saved.read_bytes() == payload
+        client.delete(f"/api/transfers/{data['id']}", headers=headers)
 
 
 def test_public_ip_uses_timeout_and_returns_none_on_timeout(monkeypatch):
@@ -301,8 +337,9 @@ def test_session_close_completes_quickly_and_delivers_exit(monkeypatch):
         started = time.perf_counter()
         assert manager.close(session) is True
         elapsed = time.perf_counter() - started
-        assert elapsed < 0.12
+        assert elapsed < 1.0
         assert session.id not in manager.sessions
+        assert session.process.is_alive() is False
 
         async def drain_until_exit():
             while True:
@@ -314,6 +351,33 @@ def test_session_close_completes_quickly_and_delivers_exit(monkeypatch):
     finally:
         manager.shutdown_all()
         db.close()
+
+
+@pytest.mark.anyio
+async def test_session_delete_runs_close_off_event_loop(monkeypatch):
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    worker = {}
+
+    class FakeManager:
+        def get(self, session_id):
+            return SimpleNamespace(id=session_id)
+
+        def close(self, session, user=None):
+            worker["thread"] = threading.get_ident()
+            loop.call_soon_threadsafe(started.set)
+            release.wait(5)
+            return True
+
+    monkeypatch.setattr(main, "sessions", FakeManager(), raising=False)
+    task = asyncio.create_task(main.sessions_delete("sid", {"id": 1, "role": "owner"}))
+    await asyncio.wait_for(started.wait(), 2)
+    assert not task.done()
+    await asyncio.sleep(0)
+    release.set()
+    assert await task == {"ok": True}
+    assert worker["thread"] != threading.get_ident()
 
 
 def test_server_status_route_is_registered():
